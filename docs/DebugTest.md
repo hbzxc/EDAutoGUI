@@ -26,6 +26,14 @@
 * Station
 * Single Waypoint Assist
 
+## Nav Find Station Test
+* Station — name as shown in the Navigation list (e.g. Ito Landing)
+* Lock target when found — optional `UI_Select`×2 after OCR match
+* Find in Navigation List — OCRs the visible list, finds the target’s row index vs the highlight, then taps Down/Up that many times (commodities-style), and verifies the highlight
+
+Also: `python -m unittest test_NavPanel.NavPanelTestCase.test_nav_panel_find_station_in_list`  
+(set `EDAP_NAV_TEST_STATION` to override the default station name).
+
 ## Other Settings
 * Debug Overlay - Enables debug data to be displayed over the Elite Dangerous screen while playing the game.
 * Debug OCR - Enables OCR debug output to be stored in the 'ocr_output' folder.

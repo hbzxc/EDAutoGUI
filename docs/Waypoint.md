@@ -60,6 +60,9 @@ A simple reference for common actions:
 * Enter system data, leave station data blank.
 ### Travel to Station
 * Enter system and station data, leave commodity data blank. For travel within the current system, leave system data blank. 
+### Spansh trade loops
+To discover round-trip buy→sell loops from your current station using Spansh and export them as waypoints, see [TradeLoops.md](TradeLoops.md).
+
 ### Trade between station(s) and/or fleet carrier(s)
 * Enter system (options) and station data.
 * Complete Buy/Sell lists.

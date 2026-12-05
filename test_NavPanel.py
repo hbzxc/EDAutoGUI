@@ -1,4 +1,5 @@
 import logging
+import os
 import unittest
 import cv2
 
@@ -87,6 +88,27 @@ class NavPanelTestCase(unittest.TestCase):
         res = nav_pnl.lock_destination(name)
 
         self.assertTrue(res, "Failed to lock destination.")  # add assertion here
+
+    @unittest.skipUnless(running, "Elite Dangerous is not running")
+    def test_nav_panel_find_station_in_list(self):
+        """Open Navigation tab and scroll/OCR the list for a station name only.
+
+        Does not lock target (no UI_Select). Set EDAP_NAV_TEST_STATION env var to override
+        the default name (e.g. Ito Landing). Elite must be focused / in-system with nav usable.
+        """
+        logger.setLevel(logging.DEBUG)
+        name = os.environ.get('EDAP_NAV_TEST_STATION', 'Ito Landing').strip()
+        self.assertTrue(name, "Station name empty")
+
+        nav_pnl = EDNavigationPanel(self.ed_ap, self.ed_ap.scr, self.ed_ap.keys, cb=dummy_cb)
+        self.ed_ap.keys.activate_window = True
+
+        opened = nav_pnl.show_navigation_tab()
+        self.assertTrue(opened, "Failed to open Navigation tab")
+
+        found = nav_pnl.find_destination_in_list(name)
+        nav_pnl.hide_panel()
+        self.assertTrue(found, f"Failed to find '{name}' while scrolling the nav list")
 
     @unittest.skipUnless(running, "Elite Dangerous is not running")
     def test_nav_panel_request_docking(self):

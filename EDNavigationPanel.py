@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import time
 from copy import copy
 from time import sleep
 
@@ -709,99 +711,506 @@ class EDNavigationPanel:
         self.hide_panel()
         return True
 
-    def scroll_to_top_of_list(self) -> bool | None:
-        """ Attempts to scroll to the top of the list by holding 'up' and waiting until the resulting OCR
-        stops changing. This should be at the top of the list.
+    def scroll_to_top_of_list(self) -> bool:
+        """Fast scroll to top: timed UI_Up hold (no per-frame OCR)."""
+        hold = float(self.ap.config.get('NavPanelScrollTopHold', 2.0) or 2.0)
+        hold = max(0.8, min(hold, 8.0))
+        self.keys.send('UI_Down')  # leave absolute top so Up does not wrap to bottom
+        sleep(0.1)
+        self.keys.send('UI_Up', state=1)
+        try:
+            sleep(hold)
+        finally:
+            self.keys.send('UI_Up', state=0)
+            sleep(0.15)
+        logger.info(f'Nav list: scrolled to top (held Up {hold:.1f}s)')
+        return True
+
+    def _nav_text_blob(self, ocr_textlist) -> str:
+        if not ocr_textlist:
+            return ''
+        if isinstance(ocr_textlist, (list, tuple)):
+            joined = ' '.join(str(t) for t in ocr_textlist)
+        else:
+            joined = str(ocr_textlist)
+        cleaned = re.sub(r'\b\d+(?:[.,]\d+)?\s*L[sS]\b', ' ', joined)
+        return re.sub(r'\s+', ' ', cleaned).strip()
+
+    def _nav_row_matches(self, dst_name: str, ocr_textlist) -> tuple[bool, float, str]:
+        """Compare destination name to OCR text (row or full panel)."""
+        ocr_clean = self._nav_text_blob(ocr_textlist)
+        want = (dst_name or '').strip()
+        if not want:
+            return False, 0.0, ocr_clean
+        if not ocr_clean:
+            return False, 0.0, ''
+        sim = self.ocr.string_similarity(want.upper(), ocr_clean.upper())
+        want_u = want.upper()
+        ocr_u = ocr_clean.upper()
+        ocr_compact = ocr_u.replace(' ', '')
+        want_compact = want_u.replace(' ', '')
+        if want_compact and want_compact in ocr_compact:
+            sim = max(sim, 0.95)
+        elif all(tok in ocr_u for tok in want_u.split() if len(tok) > 2):
+            sim = max(sim, 0.9)
+        return sim > 0.72, sim, ocr_clean
+
+    @staticmethod
+    def _box_center_y(box) -> float | None:
+        """Center Y of a PaddleOCR box (poly or xyxy)."""
+        if box is None:
+            return None
+        try:
+            import numpy as np
+            arr = np.asarray(box, dtype=float)
+            if arr.ndim == 2 and arr.shape[1] >= 2:
+                return float(arr[:, 1].mean())
+            flat = arr.reshape(-1)
+            if flat.size >= 4:
+                # xyxy or x1,y1,x2,y2,...
+                ys = flat[1::2]
+                return float(ys.mean())
+        except Exception:
+            return None
+        return None
+
+    def _ocr_nav_rows(self, image) -> list[dict]:
+        """OCR the visible nav list into rows sorted top→bottom.
+
+        Each row: {'text': str, 'cy': float}. Nearby glyphs (name + Ls) are merged by Y.
         """
-        self.keys.send("UI_Down")  # go down in case we are at the top and don't want to go to the bottom
-        self.keys.send("UI_Up", state=1)  # got to top row
+        if image is None or getattr(image, 'size', 0) == 0:
+            return []
+        ocr_data, _texts = self.ocr.image_ocr(image, name='nav_list_rows')
+        entries: list[dict] = []
+        if ocr_data:
+            for res in ocr_data:
+                if res is None:
+                    continue
+                texts = list(res.get('rec_texts') or [])
+                # Do not use `a or b` on numpy arrays — truth value is ambiguous
+                boxes = None
+                for key in ('rec_boxes', 'dt_polys', 'rec_polys', 'dt_boxes'):
+                    cand = None
+                    try:
+                        cand = res[key]
+                    except Exception:
+                        try:
+                            cand = getattr(res, key, None)
+                        except Exception:
+                            cand = None
+                    if cand is None:
+                        continue
+                    try:
+                        n = len(cand)
+                    except Exception:
+                        n = 0
+                    if n > 0:
+                        boxes = cand
+                        break
+                if boxes is None:
+                    boxes = []
+                for i, text in enumerate(texts):
+                    t = str(text).strip()
+                    if not t:
+                        continue
+                    box = None
+                    try:
+                        if i < len(boxes):
+                            box = boxes[i]
+                    except Exception:
+                        box = None
+                    cy = self._box_center_y(box)
+                    if cy is None:
+                        cy = float(i * 20)
+                    entries.append({'text': t, 'cy': cy})
+        if not entries:
+            # Fallback: reading-order textlist without geometry
+            simple = self.ocr.image_simple_ocr(image, name='nav_list_rows_simple') or []
+            for i, t in enumerate(simple):
+                if str(t).strip():
+                    entries.append({'text': str(t).strip(), 'cy': float(i * 20)})
 
-        ocr_textlist_last = ""
-        tries = 0
-        in_list = False  # Have we seen one item yet? Prevents quiting if we have not selected the first item.
-        while 1:
-            # Get the location panel image
-            loc_panel = self.capture_location_panel()
-            if loc_panel is None:
-                return None
+        entries.sort(key=lambda e: e['cy'])
+        img_h = int(image.shape[0]) if image is not None else 400
+        y_tol = max(12.0, img_h * 0.028)
+        rows: list[dict] = []
+        for e in entries:
+            if rows and abs(e['cy'] - rows[-1]['cy']) <= y_tol:
+                rows[-1]['text'] = f"{rows[-1]['text']} {e['text']}".strip()
+                rows[-1]['cy'] = (rows[-1]['cy'] + e['cy']) / 2.0
+            else:
+                rows.append({'text': e['text'], 'cy': e['cy']})
+        return rows
 
-            # Find the selected item/menu (solid orange)
-            item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
-            img_selected, q = self.ocr.get_highlighted_item_in_image(loc_panel, item)
+    def _find_row_index(self, rows: list[dict], dst_name: str) -> tuple[int, float]:
+        """Best matching row index for destination name, or (-1, sim)."""
+        best_i, best_sim = -1, 0.0
+        for i, row in enumerate(rows):
+            _matched, sim, _ = self._nav_row_matches(dst_name, [row['text']])
+            if sim > best_sim:
+                best_sim = sim
+                best_i = i
+        if best_sim > 0.72:
+            return best_i, best_sim
+        return -1, best_sim
 
-            # Check if end of list.
-            if img_selected is None and in_list:
-                #logger.debug(f"Off end of list. Did not find '{dst_name}' in list.")
-                self.keys.send("UI_Up", state=0)  # got to top row
+    def _resolve_highlight_index(
+        self,
+        rows: list[dict],
+        highlight_cy: float | None,
+        highlight_textlist,
+    ) -> int | None:
+        """Map the current highlight to a row index.
+
+        Prefer matching the highlighted OCR text into the row list. Fall back to
+        nearest Y. Returns None if unknown — never assume row 0 (that caused false
+        Down deltas past the target).
+        """
+        if not rows:
+            return None
+        if highlight_textlist:
+            blob = self._nav_text_blob(highlight_textlist)
+            best_i, best_sim = -1, 0.0
+            for i, row in enumerate(rows):
+                _m, s, _ = self._nav_row_matches(blob, [row['text']])
+                _m2, s2, _ = self._nav_row_matches(row['text'], [blob])
+                s = max(s, s2)
+                if s > best_sim:
+                    best_sim = s
+                    best_i = i
+            if best_i >= 0 and best_sim >= 0.55:
+                return best_i
+        if highlight_cy is None:
+            return None
+        return min(range(len(rows)), key=lambda i: abs(rows[i]['cy'] - highlight_cy))
+
+    def _apply_nav_delta(self, delta: int) -> None:
+        if delta > 0:
+            self.keys.send('UI_Down', hold=0.05, repeat=delta)
+        elif delta < 0:
+            self.keys.send('UI_Up', hold=0.05, repeat=-delta)
+        if delta != 0:
+            sleep(0.18)
+
+    @staticmethod
+    def _highlight_is_at_bottom(
+        highlight_i: int | None,
+        n_rows: int,
+        highlight_cy: float | None,
+        img_h: int,
+    ) -> bool:
+        """True when the orange selection is pinned to the bottom of the visible list.
+
+        After overshooting while going Down, ED keeps the highlight on the last visible
+        row while the target sits higher in the list.
+        """
+        if n_rows <= 0:
+            return False
+        if highlight_i is not None and highlight_i >= max(0, n_rows - 2):
+            return True
+        if highlight_cy is not None and img_h > 0 and (highlight_cy / img_h) >= 0.78:
+            return True
+        return False
+
+    def _ocr_highlight_text(self, img_selected) -> list | None:
+        """OCR a black-on-orange selected row; boost contrast if plain OCR is empty."""
+        if img_selected is None:
+            return None
+        text = self.ocr.image_simple_ocr(img_selected)
+        if text:
+            return text
+        try:
+            boosted = self.ocr._boost_highlight_for_ocr(img_selected)
+            text = self.ocr.image_simple_ocr(boosted)
+            if text:
+                logger.info(f'Nav highlight OCR used boost: {text}')
+            return text
+        except Exception:
+            return None
+
+    def _snapshot_nav_seek(self, dst_name: str, item: Quad) -> dict | None:
+        """One capture: rows, highlight index/text, target index, bottom/overshoot flags."""
+        loc_panel = self.capture_location_panel()
+        if loc_panel is None:
+            return None
+        img_h = loc_panel.shape[0]
+        img_selected, quad = self.ocr.get_highlighted_item_in_image(
+            loc_panel, item, prefer_top=False
+        )
+        highlight_cy = None
+        if quad is not None:
+            highlight_cy = ((quad.top + quad.bottom) / 2.0) * img_h
+        highlight_text = self._ocr_highlight_text(img_selected)
+
+        matched = False
+        match_sim = 0.0
+        ocr_clean = ''
+        if highlight_text:
+            matched, match_sim, ocr_clean = self._nav_row_matches(dst_name, highlight_text)
+            if quad is not None:
+                self._overlay_selected_in_location(
+                    'nav_panel_item', quad, f'{ocr_clean} {match_sim:.2f}'
+                )
+            self._show_cv_image(
+                'nav_selected', img_selected, [f'{ocr_clean} {match_sim:.2f}', f'want: {dst_name}']
+            )
+
+        rows = self._ocr_nav_rows(loc_panel)
+        target_i, target_sim = self._find_row_index(rows, dst_name) if rows else (-1, 0.0)
+        highlight_i = self._resolve_highlight_index(rows, highlight_cy, highlight_text)
+
+        # Geometry verify: highlight band centered on the target row (text OCR may be empty)
+        geo_matched = False
+        if target_i >= 0 and rows:
+            tgt_cy = rows[target_i]['cy']
+            row_tol = max(14.0, img_h * 0.035)
+            if highlight_i is not None and highlight_i == target_i:
+                geo_matched = True
+            elif highlight_cy is not None and abs(highlight_cy - tgt_cy) <= row_tol:
+                geo_matched = True
+                if highlight_i is None:
+                    highlight_i = target_i
+
+        if geo_matched and not matched:
+            matched = True
+            match_sim = max(match_sim, 0.9)
+            if not ocr_clean:
+                ocr_clean = rows[target_i]['text'] if target_i >= 0 else '(geo)'
+            logger.info(
+                f"Nav match via geometry: highlight_i={highlight_i} "
+                f"target_i={target_i} cy={highlight_cy}"
+            )
+
+        at_bottom = self._highlight_is_at_bottom(highlight_i, len(rows), highlight_cy, img_h)
+        # Overshoot: went Down too far → highlight stuck at bottom, target higher in list
+        overshot = (
+            (not matched)
+            and at_bottom
+            and target_i >= 0
+            and highlight_i is not None
+            and target_i < highlight_i
+        )
+        return {
+            'loc_panel': loc_panel,
+            'rows': rows,
+            'matched': matched,
+            'match_sim': match_sim,
+            'ocr_clean': ocr_clean,
+            'target_i': target_i,
+            'target_sim': target_sim,
+            'highlight_i': highlight_i,
+            'highlight_cy': highlight_cy,
+            'at_bottom': at_bottom,
+            'overshot': overshot,
+            'img_h': img_h,
+        }
+
+    def _verify_highlighted_destination(self, dst_name: str) -> bool:
+        """Confirm highlight is on destination (text OCR and/or row geometry)."""
+        item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
+        snap = self._snapshot_nav_seek(dst_name, item)
+        if snap is None:
+            return False
+        logger.info(
+            f"Nav verify: want={dst_name!r} got={snap['ocr_clean']!r} "
+            f"sim={snap['match_sim']:.3f} matched={snap['matched']} "
+            f"highlight_i={snap['highlight_i']} target_i={snap['target_i']}"
+        )
+        return bool(snap['matched'])
+
+    def _seek_visible_by_index(self, dst_name: str, item: Quad) -> bool:
+        """Target is on-screen: move by index delta; detect Down-overshoot and correct Up.
+
+        Overshoot signature (from gameplay): after going Down too far, the highlight sits
+        at the bottom of the visible list and is not a match, while the target row is
+        higher in the list → direction was wrong → go Up by (highlight_i - target_i).
+        """
+        last_dir: str | None = None  # 'down' | 'up'
+
+        for attempt in range(6):
+            snap = self._snapshot_nav_seek(dst_name, item)
+            if snap is None:
                 return False
 
-            # OCR the selected item
-            ocr_textlist = self.ocr.image_simple_ocr(img_selected)
-            if ocr_textlist is not None:
-                # Check if list has not changed (we are at the top)
-                if ocr_textlist == ocr_textlist_last:
-                    tries = tries + 1
-                else:
-                    tries = 0
-                    ocr_textlist_last = ocr_textlist
+            if snap['matched']:
+                logger.info(
+                    f"Nav seek: on '{dst_name}' (sim={snap['match_sim']:.3f})"
+                )
+                return True
 
-                # Require some counts in case we hit multiple 'UNIDENTIFIED SIGNAL SOURCE',
-                # 'CONFLICT ZONE' or other repetitive text
-                if tries >= 3:
-                    self.keys.send("UI_Up", state=0)  # got to top row
+            rows = snap['rows']
+            if not rows:
+                return False
+
+            ti = snap['target_i']
+            hi = snap['highlight_i']
+            logger.info(
+                f"Nav seek attempt {attempt + 1}: highlight_i={hi} target_i={ti} "
+                f"at_bottom={snap['at_bottom']} overshot={snap['overshot']} "
+                f"last_dir={last_dir} got={snap['ocr_clean']!r}"
+            )
+
+            # --- Overshoot correction: highlight at bottom + target above → Up ---
+            if snap['overshot'] or (
+                last_dir == 'down'
+                and snap['at_bottom']
+                and not snap['matched']
+                and ti >= 0
+                and hi is not None
+                and ti < hi
+            ):
+                corr = ti - hi  # negative
+                logger.info(
+                    f"Nav overshoot: highlight at bottom (i={hi}), "
+                    f"target higher (i={ti}) — reversing Up x{-corr}"
+                )
+                self._apply_nav_delta(corr)
+                last_dir = 'up'
+                if self._verify_highlighted_destination(dst_name):
                     return True
+                continue
+
+            # Went Down, highlight pinned at bottom, target not matched — at least reverse
+            if last_dir == 'down' and snap['at_bottom'] and not snap['matched']:
+                ups = 1
+                if ti >= 0 and hi is not None and ti < hi:
+                    ups = hi - ti
+                elif ti < 0:
+                    # Target scrolled off above — climb back toward it
+                    ups = max(3, len(rows) // 2)
+                logger.info(
+                    f"Nav overshoot (bottom highlight after Down): Up x{ups}"
+                )
+                self._apply_nav_delta(-ups)
+                last_dir = 'up'
+                if self._verify_highlighted_destination(dst_name):
+                    return True
+                continue
+
+            if ti < 0:
+                logger.warning(
+                    f"Nav seek: '{dst_name}' not in row list (sim={snap['target_sim']:.3f})"
+                )
+                return False
+
+            if hi is None:
+                # Unknown highlight: if we were going Down, prefer Up (overshoot likely)
+                prefer = ('up', 'down') if last_dir == 'down' else ('down', 'up')
+                logger.info(f"Nav seek: highlight index unknown — fine step {prefer}")
+                for direction in prefer:
+                    for _ in range(min(12, len(rows) + 2)):
+                        if self._verify_highlighted_destination(dst_name):
+                            return True
+                        key = 'UI_Down' if direction == 'down' else 'UI_Up'
+                        self.keys.send(key, hold=0.05)
+                        sleep(0.08)
+                        last_dir = direction
+                return False
+
+            delta = ti - hi
+            if delta == 0:
+                for nudge in (-1, 1, -2, 2):  # try Up first after possible overshoot
+                    self._apply_nav_delta(nudge)
+                    last_dir = 'down' if nudge > 0 else 'up'
+                    if self._verify_highlighted_destination(dst_name):
+                        return True
+                    self._apply_nav_delta(-nudge)
+                return False
+
+            # Never continue Down while already sitting on the bottom row
+            if delta > 0 and snap['at_bottom']:
+                logger.info(
+                    "Nav seek: refused Down while highlight already at bottom — "
+                    f"forcing Up toward target (i={ti})"
+                )
+                delta = ti - hi
+                if delta >= 0:
+                    delta = -max(1, hi - ti) if ti < hi else -1
+
+            logger.info(
+                f"Nav seek: delta={delta} ({'Down' if delta > 0 else 'Up'} x{abs(delta)})"
+            )
+            self._apply_nav_delta(delta)
+            last_dir = 'down' if delta > 0 else 'up'
+            if self._verify_highlighted_destination(dst_name):
+                return True
+        return False
 
     def find_destination_in_list(self, dst_name) -> bool:
-        # tries is the number of rows to go through to find the item looking for
-        # the Nav Panel should be filtered to reduce the number of rows in the list
-        q_out = None
+        """Find destination like commodities: OCR the list, compute index, tap Down/Up N times.
 
-        # Scroll to top of list
+        1) OCR the whole visible list (with Y order)
+        2) Locate target row vs currently highlighted row (by highlight OCR text + Y)
+        3) Apply delta with UI_Down/UI_Up; if overshoot, re-OCR and go the other way
+        4) If target not on this page, advance by almost one page and repeat
+        """
         res = self.scroll_to_top_of_list()
         if not res:
-            logger.debug(f"Unable to scroll to top of list.")
+            logger.warning('Unable to scroll to top of nav list.')
             return False
 
-        y_last = -1
-        in_list = False  # Have we seen one item yet? Prevents quiting if we have not selected the first item.
-        while 1:
-            # Get the location panel image
+        max_pages = int(self.ap.config.get('NavPanelMaxScrollPages', 12) or 12)
+        max_pages = max(3, min(max_pages, 30))
+        item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
+        first_sig = None
+        wrap_hits = 0
+
+        logger.info(f"Nav list: index-seek for '{dst_name}' (up to {max_pages} pages)")
+        for page in range(max_pages):
             loc_panel = self.capture_location_panel()
             if loc_panel is None:
-                return False
+                self.keys.send('UI_Down', hold=0.05, repeat=6)
+                sleep(0.15)
+                continue
 
-            # Find the selected item/menu (solid orange)
-            item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
-            img_selected, quad = self.ocr.get_highlighted_item_in_image(loc_panel, item)
+            rows = self._ocr_nav_rows(loc_panel)
+            row_names = [r['text'] for r in rows]
+            self._show_cv_image(
+                'nav_location',
+                loc_panel,
+                [f'page {page + 1}: {len(rows)} rows', f'want: {dst_name}'] + row_names[:8],
+            )
+            logger.info(f"Nav page {page + 1}: rows={row_names}")
 
-            # Check if end of list.
-            if img_selected is None and in_list:
-                logger.debug(f"Off end of list. Did not find '{dst_name}' in list.")
-                return False
+            if not rows:
+                self.keys.send('UI_Down', hold=0.05, repeat=6)
+                sleep(0.15)
+                continue
 
-            # Check if this item is above the last item (we cycled to top). The quad is a percent decimal (0.0 - 1.0).
-            if quad.top < y_last - 0.1:
-                logger.debug(f"Cycled back to top. Did not find '{dst_name}' in list.")
-                return False
-            else:
-                y_last = quad.top
+            target_i, target_sim = self._find_row_index(rows, dst_name)
+            logger.info(
+                f"Nav page {page + 1}: target_i={target_i} sim={target_sim:.3f}"
+            )
 
-            # OCR the selected item
-            sim_match = 0.8  # Similarity match 0.0 - 1.0 for 0% - 100%)
-            ocr_textlist = self.ocr.image_simple_ocr(img_selected)
-            if ocr_textlist is not None:
-                sim = self.ocr.string_similarity(f"['{dst_name.upper()}']", str(ocr_textlist))
-                label = f'{str(ocr_textlist)} {round(sim, 4)} > {sim_match}'
-                self._overlay_selected_in_location('nav_panel_item', quad, label)
-                self._show_cv_image('nav_selected', img_selected, [label, f'want: {dst_name}'])
-
-                #print(f"Similarity of ['{dst_name.upper()}'] and {str(ocr_textlist)} is {sim}")
-                if sim > sim_match:
-                    logger.debug(f"Found '{dst_name}' in list.")
+            if target_i >= 0:
+                if self._seek_visible_by_index(dst_name, item):
+                    logger.info(f"Found '{dst_name}' via index seek (page {page + 1}).")
                     return True
-                else:
-                    in_list = True
-                    self.keys.send("UI_Down")  # up to next item
+                logger.warning(
+                    f"Nav list: saw '{dst_name}' on page {page + 1} but could not select it"
+                )
+                return False
+
+            # Target not on this page — advance by almost a full page (leave overlap)
+            page_step = max(3, len(rows) - 2)
+            sig = '|'.join(row_names[:6])
+            if page == 0:
+                first_sig = sig
+            elif first_sig and sig == first_sig and page >= 2:
+                wrap_hits += 1
+                if wrap_hits >= 2:
+                    logger.info(f"Nav list: wrapped without finding '{dst_name}'")
+                    return False
+            else:
+                wrap_hits = 0
+
+            logger.info(f"Nav page {page + 1}: '{dst_name}' not visible — Down x{page_step}")
+            self.keys.send('UI_Down', hold=0.05, repeat=page_step)
+            sleep(0.2)
+
+        logger.info(f"Nav list: scanned {max_pages} pages; did not find '{dst_name}'")
+        return False
 
 
 def dummy_cb(msg, body=None):

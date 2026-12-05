@@ -6,6 +6,7 @@ from copy import copy
 import cv2
 
 from EDJournal import StationType
+from CargoParser import CargoParser
 from MarketParser import MarketParser
 from StatusParser import StatusParser
 from time import sleep
@@ -117,36 +118,41 @@ class EDStationServicesInShip:
         # Go down to station services
         res = self.goto_station_services()
         if not res:
+            logger.error(
+                "Station Services did not open (OCR never matched CONNECTED / locale STN_SVCS_CONNECTED_TO)."
+            )
+            self.ap_ckb('log', "Failed to open Station Services.")
             return False
 
         # Try to determine commodities button on the services screen. Have seen it below Mission Board and too
         # right of the mission board.
-        res = self.determine_commodities_location()
-        if res == "":
+        nav = self.determine_commodities_location()
+        if nav == "":
             logger.warning("Unable to find COMMODITIES MARKET button on Station Services screen.")
             return False
 
         self.ap_ckb('log+vce', "Connecting to commodities market.")
+        logger.info(f"Opening Commodities Market via nav path '{nav}'")
 
-        # Select Mission Board
-        if res == "RR":
+        # Select Commodities Market
+        if nav == "RR":
             # Fleet Carrier COMMODITIES MARKET location top right, with:
             # uni cart, redemption, tritium depot, shipyard, crew lounge
             self.keys.send('UI_Right', repeat=2)
             self.keys.send('UI_Select')  # Select Commodities
 
-        elif res == "RD":
+        elif nav == "RD":
             # Squadron Fleet Carrier COMMODITIES MARKET location right and one down
             self.keys.send('UI_Right')
             self.keys.send('UI_Down')
             self.keys.send('UI_Select')  # Select Commodities
 
-        elif res == "R":
+        elif nav == "R":
             # Outpost COMMODITIES MARKET location in middle column
             self.keys.send('UI_Right')
             self.keys.send('UI_Select')  # Select Commodities
 
-        elif res == "D":
+        elif nav == "D":
             # Orbital station COMMODITIES MARKET location bottom left
             self.keys.send('UI_Down')
             self.keys.send('UI_Select')  # Select Commodities
@@ -156,8 +162,26 @@ class EDStationServicesInShip:
             self.ap.overlay.overlay_quad_pct('commodities_market', mkt, (0, 255, 0), 2, 5)
             self.ap.overlay.overlay_paint()
 
-        # Wait for screen to appear
-        res = self.ocr.wait_for_text(self.ap, [self.locale["COMMODITIES_MARKET"]], self.reg['title'], timeout=15)
+        # Wait for screen to appear. OCR often misses the large "COMMODITIES MARKET"
+        # header and only reads the lines under it (station name + ECONOMY: ...).
+        title_texts = [
+            self.locale["COMMODITIES_MARKET"],
+            "BUY FROM MARKET",
+            "ECONOMY",
+        ]
+        # Prefer a taller top-left strip; calibrated title can sit below the header.
+        title_reg = self.reg.get('title') or {'rect': [0.02, 0.05, 0.40, 0.22]}
+        res = self.ocr.wait_for_text(self.ap, title_texts, title_reg, timeout=15)
+        if not res:
+            # Retry with a fixed absolute strip that includes the header on ultrawide
+            fallback_reg = {'rect': [0.02, 0.04, 0.40, 0.22]}
+            res = self.ocr.wait_for_text(self.ap, title_texts, fallback_reg, timeout=8)
+        if not res:
+            logger.error(
+                "Commodities Market title OCR timed out "
+                f"(looking for any of {title_texts})."
+            )
+            self.ap_ckb('log', "Opened Station Services but Commodities Market title not detected.")
         return res
 
     @staticmethod
@@ -215,12 +239,22 @@ class CommoditiesMarket:
         self.ap_ckb = cb
 
         self.market_parser = MarketParser()
+        self.cargo_parser = CargoParser()
         # The reg rect is top left x, y, and bottom right x, y in fraction of screen resolution at 1920x1080
         self.reg = {'cargo_col': {'rect': [0.13, 0.227, 0.19, 0.90]},
                     'commodity_name_col': {'rect': [0.19, 0.227, 0.41, 0.90]},
                     'supply_demand_col': {'rect': [0.42, 0.227, 0.49, 0.90]}}
         self.commodity_row_width = 422  # Buy/sell item width in pixels at 1920x1080
         self.commodity_row_height = 35  # Buy/sell item height in pixels at 1920x1080
+
+    def _cargo(self, cargo_parser=None) -> CargoParser:
+        """Prefer caller's cargo parser, else the shared waypoint one, else local."""
+        if cargo_parser is not None:
+            return cargo_parser
+        try:
+            return self.ap.waypoint.cargo_parser
+        except Exception:
+            return self.cargo_parser
 
     def select_buy(self, keys) -> bool:
         """ Select Buy. Assumes on Commodities Market screen. """
@@ -251,11 +285,17 @@ class CommoditiesMarket:
 
     def buy_commodity(self, keys, name: str, qty: int, free_cargo: int) -> tuple[bool, int]:
         """ Buy qty of commodity. If qty >= 9999 then buy as much as possible.
-        Assumed to be in the commodities buy screen in the list. """
+        Assumed to be in the commodities buy screen in the list.
+        Confirms success via Cargo.json inventory delta (not UI alone).
+        """
 
         # If we are updating requirement count, me might have all the qty we need
         if qty <= 0:
             return False, 0
+
+        cargo = self._cargo()
+        cargo.force_reread()
+        before_count = cargo.get_item_count(name)
 
         # Determine if station sells the commodity!
         self.market_parser.get_market_data()
@@ -276,8 +316,10 @@ class CommoditiesMarket:
                     logger.debug(f"Execute trade: Buy {name} (want {qty} of {stock} avail.) at position {index + 1}.")
                     break
 
-        # Actual qty we can sell
+        # Actual qty we can buy
         act_qty = min(qty, stock, free_cargo)
+        if index < 0 or act_qty <= 0:
+            return False, 0
 
         # See if we buy all and if so, remove the item to update the list, as the item will be removed
         # from the commodities screen, but the market.json will not be updated.
@@ -288,71 +330,50 @@ class CommoditiesMarket:
                     # Set the stock bracket to 0, so it does not get included in available commodities list.
                     self.market_parser.current_data['Items'][i]['StockBracket'] = 0
 
-        if index > -1:
-            keys.send('UI_Up', hold=5.0)  # go up to top of list
-            sleep(1.0)
-            keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
+        keys.send('UI_Up', hold=5.0)  # go up to top of list
+        sleep(1.0)
+        keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
 
-            # # Get the goods panel image
-            # goods_panel = self.capture_goods_panel()
-            # if goods_panel is None:
-            #     return False, 0
-            #
-            # # Find the selected item/menu (solid orange)
-            # img_selected, quad = self.ocr.get_highlighted_item_in_image(goods_panel,
-            #                                                             self.parent.sub_reg_size['commodity_name']['width'],
-            #                                                             self.parent.sub_reg_size['commodity_name']['height'])
-            # # Check if end of list.
-            # if img_selected is None:
-            #     # logger.debug(f"Off end of list. Did not find '{dst_name}' in list.")
-            #     return False, 0
-            #
-            # if self.ap.debug_overlay:
-            #     # Scale the selected item down to the scale of the tab bar
-            #     loc_pnl_quad = Quad.from_rect(self.parent.sub_reg['location_panel']['rect'])
-            #
-            #     # Overlay OCR result
-            #     self.ap.overlay.overlay_quad_pix('nav_panel_item', q_out, (0, 255, 0), 2)
-            #     self.ap.overlay.overlay_paint()
-            #
-            #     # OCR the selected item
-            #     sim_match = 0.8  # Similarity match 0.0 - 1.0 for 0% - 100%)
-            #     ocr_textlist = self.ocr.image_simple_ocr(img_selected)
-            #     if ocr_textlist is not None:
-            #         if self.ap.debug_overlay:
-            #             # Overlay OCR result
-            #             self.ap.overlay.overlay_floating_text('nav_panel_item_text', f'{str(ocr_textlist)}',
-            #                                                   q_out.left, q_out.top - 25, (0, 255, 0))
-            #             self.ap.overlay.overlay_paint()
+        sleep(0.75)
+        keys.send('UI_Select')  # Select that commodity
 
-            sleep(0.75)
-            keys.send('UI_Select')  # Select that commodity
+        if self.ap.debug_overlay:
+            q = Quad.from_rect(self.parent.reg['buy_qty_box']['rect'])
+            self.ap.overlay.overlay_quad_pct('buy_qty_box', q, (0, 255, 0), 2, 5)
+            self.ap.overlay.overlay_paint()
 
-            if self.ap.debug_overlay:
-                q = Quad.from_rect(self.parent.reg['buy_qty_box']['rect'])
-                self.ap.overlay.overlay_quad_pct('buy_qty_box', q, (0, 255, 0), 2, 5)
-                self.ap.overlay.overlay_paint()
+        sleep(0.5)  # give time to popup
+        keys.send('UI_Up', repeat=2)  # go up to quantity to buy (may not default to this)
+        # Log the planned quantity
+        self.ap_ckb('log+vce', f"Buying {act_qty} units of {name}.")
+        logger.info(f"Attempting to buy {act_qty} units of {name}")
+        # Increment count
+        if qty >= 9999 or qty >= stock or qty >= free_cargo:
+            keys.send("UI_Right", hold=4)
+        else:
+            keys.send("UI_Right", hold=0.04, repeat=act_qty)
+        keys.send('UI_Down')
+        keys.send('UI_Select')  # Select Buy
+        sleep(0.5)
 
-            sleep(0.5)  # give time to popup
-            keys.send('UI_Up', repeat=2)  # go up to quantity to buy (may not default to this)
-            # Log the planned quantity
-            self.ap_ckb('log+vce', f"Buying {act_qty} units of {name}.")
-            logger.info(f"Attempting to buy {act_qty} units of {name}")
-            # Increment count
-            if qty >= 9999 or qty >= stock or qty >= free_cargo:
-                keys.send("UI_Right", hold=4)
-            else:
-                keys.send("UI_Right", hold=0.04, repeat=act_qty)
-            keys.send('UI_Down')
-            keys.send('UI_Select')  # Select Buy
-            sleep(0.5)
-            # keys.send('UI_Back')  # Back to commodities list
-
-        return True, act_qty
+        # Confirm via Cargo.json — return actual delta, not the planned qty
+        ok, after = cargo.wait_for_item_change(name, before_count, expect_increase=True, timeout=12.0)
+        bought = max(0, after - before_count)
+        if not ok or bought <= 0:
+            self.ap_ckb('log', f"Buy not confirmed in Cargo.json for {name} (still {after}).")
+            logger.error(f"Buy verify failed: {name} before={before_count} after={after}")
+            return False, 0
+        if bought != act_qty:
+            logger.warning(f"Buy qty mismatch for {name}: planned {act_qty}, cargo delta {bought}")
+            self.ap_ckb('log', f"Bought {bought} of {name} (planned {act_qty}) — confirmed via Cargo.json.")
+        else:
+            logger.info(f"Buy confirmed via Cargo.json: +{bought} {name} ({before_count} → {after})")
+        return True, bought
 
     def sell_commodity(self, keys, name: str, qty: int, cargo_parser) -> tuple[bool, int]:
         """ Sell qty of commodity. If qty >= 9999 then sell as much as possible.
         Assumed to be in the commodities sell screen in the list.
+        Confirms success via Cargo.json inventory delta (not UI alone).
         @param keys: Keys class for sending keystrokes.
         @param name: Name of the commodity.
         @param qty: Quantity to sell.
@@ -364,7 +385,9 @@ class CommoditiesMarket:
         if qty <= 0:
             return False, 0
 
-
+        cargo = self._cargo(cargo_parser)
+        cargo.force_reread()
+        before_count = cargo.get_item_count(name)
 
         # Determine if station buys the commodity!
         self.market_parser.get_market_data()
@@ -376,7 +399,7 @@ class CommoditiesMarket:
         # Find commodity in market and return the index
         index = -1
         demand = 0
-        sellable_items = self.market_parser.get_sellable_items(cargo_parser)
+        sellable_items = self.market_parser.get_sellable_items(cargo)
         if sellable_items is not None:
             for i, value in enumerate(sellable_items):
                 if value['Name_Localised'].upper() == name.upper():
@@ -385,49 +408,60 @@ class CommoditiesMarket:
                     logger.debug(f"Execute trade: Sell {name} ({qty} of {demand} demanded) at position {index + 1}.")
                     break
 
-        # Check how many of the item do we have.
-        qty_in_cargo = 9999
-        if cargo_parser.get_item(name) is not None:
-            cargo_item = cargo_parser.get_item(name)
-            qty_in_cargo = cargo_item['Count']
+        qty_in_cargo = before_count
+        if qty_in_cargo <= 0:
+            logger.info(f"Unable to sell {name}. None in cargo hold.")
+            return False, 0
 
         # Qty we can sell. Unlike buying, we can sell more than the demand
         # But maybe not at all stations!
         act_qty = min(qty, qty_in_cargo)
+        if index < 0 or act_qty <= 0:
+            return False, 0
 
-        if index > -1:
-            keys.send('UI_Up', hold=5.0)  # go up to top of list
-            sleep(1.0)
-            keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
+        keys.send('UI_Up', hold=5.0)  # go up to top of list
+        sleep(1.0)
+        keys.send('UI_Down', hold=0.05, repeat=index)  # go down # of times user specified
 
-            sleep(0.75)
-            keys.send('UI_Select')  # Select that commodity
+        sleep(0.75)
+        keys.send('UI_Select')  # Select that commodity
 
-            if self.ap.debug_overlay:
-                q = Quad.from_rect(self.parent.reg['sell_qty_box']['rect'])
-                self.ap.overlay.overlay_quad_pct('sell_qty_box', q, (0, 255, 0), 2, 5)
-                self.ap.overlay.overlay_paint()
+        if self.ap.debug_overlay:
+            q = Quad.from_rect(self.parent.reg['sell_qty_box']['rect'])
+            self.ap.overlay.overlay_quad_pct('sell_qty_box', q, (0, 255, 0), 2, 5)
+            self.ap.overlay.overlay_paint()
 
-            sleep(0.5)  # give time for popup
-            keys.send('UI_Up', repeat=2)  # make sure at top
+        sleep(0.5)  # give time for popup
+        keys.send('UI_Up', repeat=2)  # make sure at top
 
-            # Sell all if quantity is 9999 or if we are selling
-            if act_qty >= 9999 or qty_in_cargo <= act_qty:
-                self.ap_ckb('log+vce', f"Selling all our units of {name}.")
-                logger.info(f"Attempting to sell all our units of {name}")
-                keys.send("UI_Right", hold=4)
-            else:
-                self.ap_ckb('log+vce', f"Selling {act_qty} units of {name}.")
-                logger.info(f"Attempting to sell {act_qty} units of {name}")
-                keys.send('UI_Left', hold=4.0)  # Clear quantity to 0
-                keys.send("UI_Right", hold=0.04, repeat=act_qty)
+        # Sell all if quantity is 9999 or if we are selling
+        if act_qty >= 9999 or qty_in_cargo <= act_qty:
+            self.ap_ckb('log+vce', f"Selling all our units of {name}.")
+            logger.info(f"Attempting to sell all our units of {name}")
+            keys.send("UI_Right", hold=4)
+        else:
+            self.ap_ckb('log+vce', f"Selling {act_qty} units of {name}.")
+            logger.info(f"Attempting to sell {act_qty} units of {name}")
+            keys.send('UI_Left', hold=4.0)  # Clear quantity to 0
+            keys.send("UI_Right", hold=0.04, repeat=act_qty)
 
-            keys.send('UI_Down')  # Down to the Sell button (already assume sell all)
-            keys.send('UI_Select')  # Select to Sell all
-            sleep(0.5)
-            # keys.send('UI_Back')  # Back to commodities list
+        keys.send('UI_Down')  # Down to the Sell button (already assume sell all)
+        keys.send('UI_Select')  # Select to Sell all
+        sleep(0.5)
 
-        return True, act_qty
+        # Confirm via Cargo.json — return actual delta, not the planned qty
+        ok, after = cargo.wait_for_item_change(name, before_count, expect_increase=False, timeout=12.0)
+        sold = max(0, before_count - after)
+        if not ok or sold <= 0:
+            self.ap_ckb('log', f"Sell not confirmed in Cargo.json for {name} (still {after}).")
+            logger.error(f"Sell verify failed: {name} before={before_count} after={after}")
+            return False, 0
+        if sold != act_qty and act_qty < 9999:
+            logger.warning(f"Sell qty mismatch for {name}: planned {act_qty}, cargo delta {sold}")
+            self.ap_ckb('log', f"Sold {sold} of {name} (planned {act_qty}) — confirmed via Cargo.json.")
+        else:
+            logger.info(f"Sell confirmed via Cargo.json: -{sold} {name} ({before_count} → {after})")
+        return True, sold
 
     def capture_goods_panel(self):
         """ Get the location panel from within the nav panel.

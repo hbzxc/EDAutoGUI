@@ -58,6 +58,16 @@ class EDShipControl:
         self.keys = keys
         self.ap_ckb = cb
         self.status_parser = StatusParser()
+        # Last hold duration used by pitch/yaw/roll (seconds) — for align self-cal
+        self.last_htime: float = 0.0
+
+    def persist_rpy_curves(self):
+        """Write in-memory ship RPY curves to ship_configs.json."""
+        try:
+            from EDAPColonizeEditor import write_json_file
+            write_json_file(self.ap.ship_configs, filepath='./configs/ship_configs.json')
+        except Exception as e:
+            self.ap_ckb('log', f'Failed to persist RPY curves: {e}')
 
     def add_to_roll_curve(self, angle: float, rate: float):
         """
@@ -306,6 +316,7 @@ class EDShipControl:
             self.keys.send('PitchUpButton', hold=htime)
         else:
             self.keys.send('PitchDownButton', hold=htime)
+        self.last_htime = htime
 
         # Calculate error
         # Calc the position we want to achieve
@@ -323,8 +334,8 @@ class EDShipControl:
             if abs(err) > close:
                 # Add angle and time to curve
                 act_ang = abs(cur_deg - off['pit'])
-                rate = act_ang / htime
-                if auto_tune:
+                rate = act_ang / htime if htime > 1e-6 else 0.0
+                if auto_tune and rate > 0:
                     # Add a new point for the detected rate
                     self.add_to_pitch_curve(act_ang, rate)
                     # Update the existing point as well
@@ -399,6 +410,7 @@ class EDShipControl:
             self.keys.send('YawRightButton', hold=htime)
         else:
             self.keys.send('YawLeftButton', hold=htime)
+        self.last_htime = htime
 
         # Calculate error
         # Auto-tune if necessary
@@ -417,8 +429,8 @@ class EDShipControl:
             if abs(err) > close:
                 # Add angle and time to curve
                 act_ang = abs(cur_deg - off['yaw'])
-                rate = act_ang / htime
-                if auto_tune:
+                rate = act_ang / htime if htime > 1e-6 else 0.0
+                if auto_tune and rate > 0:
                     # Add a new point for the detected rate
                     self.add_to_yaw_curve(act_ang, rate)
                     # Update the existing point as well

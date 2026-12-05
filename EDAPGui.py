@@ -39,6 +39,7 @@ from EDAPColonizeEditor import ColonizeEditorTab
 # from EDJournal import *
 from ED_AP import *
 from EDAPWaypointEditor import WaypointEditorTab
+from EDTradeLoopsGui import TradeLoopsTab
 
 from EDlogger import logger
 from RPYLineEditor import line_editor
@@ -118,10 +119,14 @@ class APGui:
             'FSD Route Assist': "Will execute your route. \nAt each jump the sequence will perform some fuel scooping.",
             'Supercruise Assist': "Will keep your ship pointed to target, \nyou target can only be a station for the autodocking to work.",
             'Waypoint Assist': "When selected, will prompt for the waypoint file. \nThe waypoint file contains System names that \nwill be entered into Galaxy Map and route plotted.",
+            'Trade Loop Assist': "Runs the applied Spansh trade loop (waypoints/trade_loop.json).\nTargets stations by Nav Panel OCR name.\nApply a loop on the Trade Loops tab first.",
             'Robigo Assist': "",
             'DSS Assist': "When selected, will perform DSS scans while you are traveling between stars.",
             'Single Waypoint Assist': "",
             'Dock Assist': "Test-only: runs the docking procedure alone.\nBe in normal space near the station (<~7.5 km),\nwith a Docking Computer fitted.",
+            'Buy Commodities Test': "Test-only: opens Station Services → Commodities Market\nand buys the named commodity. Must be docked.",
+            'Sell Commodities Test': "Test-only: opens Station Services → Commodities Market\nand sells the named commodity. Must be docked\nwith that cargo on board. Qty 9999 = sell all.",
+            'Nav Find Station Test': "Test-only: opens the Navigation panel and scrolls the\nlist with OCR until the station name is found.\nDoes not fly or dock. Optionally locks the target.",
             'ELW Scanner': "Will perform FSS scans while FSD Assist is traveling between stars. \nIf the FSS shows a signal in the region of Earth, \nWater or Ammonia type worlds, it will announce that discovery.",
             'AFK Combat Assist': "Used with a AFK Combat ship in a Rez Zone.",
             'RollRate': "Roll rate your ship has in deg/sec. Higher the number the more maneuverable the ship.",
@@ -183,10 +188,13 @@ class APGui:
         self.FSD_A_running = False
         self.SC_A_running = False
         self.WP_A_running = False
+        self.TL_A_running = False
         self.RO_A_running = False
         self.DSS_A_running = False
         self.SWP_A_running = False
         self.DOCK_A_running = False
+        self.BUY_A_running = False
+        self.SELL_A_running = False
 
         self.cv_view = False
 
@@ -326,6 +334,11 @@ class APGui:
         elif msg == 'waypoint_start':
             self.checkboxvar['Waypoint Assist'].set(1)
             self.check_cb('Waypoint Assist')
+        elif msg == 'trade_loop_stop':
+            logger.debug("Detected 'trade_loop_stop' callback msg")
+            if 'Trade Loop Assist' in self.checkboxvar:
+                self.checkboxvar['Trade Loop Assist'].set(0)
+                self.check_cb('Trade Loop Assist')
         elif msg == 'robigo_stop':
             logger.debug("Detected 'robigo_stop' callback msg")
             self.checkboxvar['Robigo Assist'].set(0)
@@ -353,6 +366,14 @@ class APGui:
             logger.debug("Detected 'dock_stop' callback msg")
             self.checkboxvar['Dock Assist'].set(0)
             self.check_cb('Dock Assist')
+        elif msg == 'buy_commodities_stop':
+            logger.debug("Detected 'buy_commodities_stop' callback msg")
+            self.checkboxvar['Buy Commodities Test'].set(0)
+            self.check_cb('Buy Commodities Test')
+        elif msg == 'sell_commodities_stop':
+            logger.debug("Detected 'sell_commodities_stop' callback msg")
+            self.checkboxvar['Sell Commodities Test'].set(0)
+            self.check_cb('Sell Commodities Test')
 
         elif msg == 'stop_all_assists':
             logger.debug("Detected 'stop_all_assists' callback msg")
@@ -365,6 +386,10 @@ class APGui:
 
             self.checkboxvar['Waypoint Assist'].set(0)
             self.check_cb('Waypoint Assist')
+
+            if 'Trade Loop Assist' in self.checkboxvar:
+                self.checkboxvar['Trade Loop Assist'].set(0)
+                self.check_cb('Trade Loop Assist')
 
             self.checkboxvar['Robigo Assist'].set(0)
             self.check_cb('Robigo Assist')
@@ -380,6 +405,14 @@ class APGui:
 
             self.checkboxvar['Dock Assist'].set(0)
             self.check_cb('Dock Assist')
+
+            if 'Buy Commodities Test' in self.checkboxvar:
+                self.checkboxvar['Buy Commodities Test'].set(0)
+                self.check_cb('Buy Commodities Test')
+
+            if 'Sell Commodities Test' in self.checkboxvar:
+                self.checkboxvar['Sell Commodities Test'].set(0)
+                self.check_cb('Sell Commodities Test')
 
         elif msg == 'jumpcount':
             self.update_jumpcount(body)
@@ -491,6 +524,37 @@ class APGui:
         self.ed_ap.vce.say("Waypoint Assist Off")
         self.update_statusline("Idle")
 
+    def start_trade_loop(self):
+        logger.debug("Entered: start_trade_loop")
+        if not self.ed_ap.ensure_trade_loop_waypoints():
+            self.TL_A_running = False
+            self.checkboxvar['Trade Loop Assist'].set(0)
+            # Peers were disabled before start; restore them
+            for name in (
+                'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
+                'AFK Combat Assist', 'Robigo Assist', 'DSS Assist',
+            ):
+                if name in self.lab_ck:
+                    self.lab_ck[name].config(state='active')
+            return
+        if hasattr(self, 'waypoint_editor_tab') and self.waypoint_editor_tab:
+            try:
+                self.waypoint_editor_tab.editor_load_waypoint_file('./waypoints/trade_loop.json')
+            except Exception:
+                pass
+        self.ed_ap.set_trade_loop_assist(True)
+        self.TL_A_running = True
+        self.log_msg("Trade Loop Assist start")
+        self.ed_ap.vce.say("Trade Loop Assist On")
+
+    def stop_trade_loop(self):
+        logger.debug("Entered: stop_trade_loop")
+        self.ed_ap.set_trade_loop_assist(False)
+        self.TL_A_running = False
+        self.log_msg("Trade Loop Assist stop")
+        self.ed_ap.vce.say("Trade Loop Assist Off")
+        self.update_statusline("Idle")
+
     def start_robigo(self):
         logger.debug("Entered: start_robigo")
         self.ed_ap.set_robigo_assist(True)
@@ -558,6 +622,96 @@ class APGui:
         self.log_msg("Dock Assist stop")
         self.ed_ap.vce.say("Dock Assist Off")
         self.update_statusline("Idle")
+
+    def start_buy_commodities_assist(self):
+        """Debug/test: open market and buy one commodity."""
+        logger.debug("Entered: start_buy_commodities_assist")
+        commodity = self.buy_test_commodity.get().strip()
+        try:
+            qty = int(self.buy_test_qty.get().strip() or '1')
+        except ValueError:
+            qty = 1
+        if not commodity:
+            self.log_msg("Buy Commodities Test: enter a commodity name first.")
+            self.checkboxvar['Buy Commodities Test'].set(0)
+            return
+        self.ed_ap.set_buy_commodities_assist(True, commodity=commodity, qty=qty)
+        self.BUY_A_running = True
+        self.log_msg(f"Buy Commodities Test start: {qty} x {commodity}")
+        self.ed_ap.vce.say("Buy Commodities Test On")
+
+    def stop_buy_commodities_assist(self):
+        """Stop buy-commodities test assist."""
+        logger.debug("Entered: stop_buy_commodities_assist")
+        self.ed_ap.set_buy_commodities_assist(False)
+        self.BUY_A_running = False
+        self.log_msg("Buy Commodities Test stop")
+        self.ed_ap.vce.say("Buy Commodities Test Off")
+        self.update_statusline("Idle")
+
+    def start_sell_commodities_assist(self):
+        """Debug/test: open market and sell one commodity."""
+        logger.debug("Entered: start_sell_commodities_assist")
+        commodity = self.sell_test_commodity.get().strip()
+        try:
+            qty = int(self.sell_test_qty.get().strip() or '1')
+        except ValueError:
+            qty = 1
+        if not commodity:
+            self.log_msg("Sell Commodities Test: enter a commodity name first.")
+            self.checkboxvar['Sell Commodities Test'].set(0)
+            return
+        self.ed_ap.set_sell_commodities_assist(True, commodity=commodity, qty=qty)
+        self.SELL_A_running = True
+        self.log_msg(f"Sell Commodities Test start: {qty} x {commodity}")
+        self.ed_ap.vce.say("Sell Commodities Test On")
+
+    def stop_sell_commodities_assist(self):
+        """Stop sell-commodities test assist."""
+        logger.debug("Entered: stop_sell_commodities_assist")
+        self.ed_ap.set_sell_commodities_assist(False)
+        self.SELL_A_running = False
+        self.log_msg("Sell Commodities Test stop")
+        self.ed_ap.vce.say("Sell Commodities Test Off")
+        self.update_statusline("Idle")
+
+    def run_nav_find_station_test(self):
+        """Debug/Test: one-shot Nav Panel scroll/OCR for the entered station name."""
+        import threading
+        from Screen import set_focus_elite_window
+
+        station = (self.nav_find_station_var.get() or '').strip()
+        if not station:
+            self.log_msg('Nav Find Station Test: enter a station name first.')
+            return
+        if getattr(self, '_nav_find_busy', False):
+            self.log_msg('Nav Find Station Test: already running.')
+            return
+
+        lock = bool(self.nav_find_lock_var.get())
+        self._nav_find_busy = True
+        self.btn_nav_find.config(state='disabled')
+        self.log_msg(f'Nav Find Station Test start: {station}' + (' (lock)' if lock else ''))
+
+        def worker():
+            try:
+                set_focus_elite_window()
+                ok = self.ed_ap.test_nav_find_station(station, lock=lock)
+                msg = (
+                    f"Nav Find Station Test: {'FOUND' if ok else 'NOT FOUND'} — {station}"
+                )
+                self.root.after(0, lambda: self.log_msg(msg))
+            except Exception as e:
+                logger.exception('Nav Find Station Test')
+                self.root.after(0, lambda: self.log_msg(f'Nav Find Station Test error: {e}'))
+            finally:
+                def _done():
+                    self._nav_find_busy = False
+                    self.btn_nav_find.config(state='normal')
+                    self.update_statusline('Idle')
+                self.root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def about(self):
         webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui")
@@ -811,6 +965,7 @@ class APGui:
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
                 self.lab_ck['Supercruise Assist'].config(state='disabled')
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
                 self.start_fsd()
@@ -820,6 +975,7 @@ class APGui:
                 self.lab_ck['Supercruise Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
 
@@ -828,6 +984,7 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='disabled')
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
                 self.start_sc()
@@ -837,6 +994,7 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
 
@@ -845,6 +1003,7 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='disabled')
                 self.lab_ck['Supercruise Assist'].config(state='disabled')
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
                 self.start_waypoint()
@@ -853,6 +1012,26 @@ class APGui:
                 self.stop_waypoint()
                 self.lab_ck['FSD Route Assist'].config(state='active')
                 self.lab_ck['Supercruise Assist'].config(state='active')
+                self.lab_ck['AFK Combat Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
+                self.lab_ck['Robigo Assist'].config(state='active')
+                self.lab_ck['DSS Assist'].config(state='active')
+
+        if field == 'Trade Loop Assist':
+            if self.checkboxvar['Trade Loop Assist'].get() == 1 and self.TL_A_running == False:
+                self.lab_ck['FSD Route Assist'].config(state='disabled')
+                self.lab_ck['Supercruise Assist'].config(state='disabled')
+                self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['AFK Combat Assist'].config(state='disabled')
+                self.lab_ck['Robigo Assist'].config(state='disabled')
+                self.lab_ck['DSS Assist'].config(state='disabled')
+                self.start_trade_loop()
+
+            elif self.checkboxvar['Trade Loop Assist'].get() == 0 and self.TL_A_running == True:
+                self.stop_trade_loop()
+                self.lab_ck['FSD Route Assist'].config(state='active')
+                self.lab_ck['Supercruise Assist'].config(state='active')
+                self.lab_ck['Waypoint Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
@@ -863,6 +1042,7 @@ class APGui:
                 self.lab_ck['Supercruise Assist'].config(state='disabled')
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
                 self.start_robigo()
 
@@ -872,6 +1052,7 @@ class APGui:
                 self.lab_ck['Supercruise Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
 
         if field == 'AFK Combat Assist':
@@ -881,6 +1062,7 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='disabled')
                 self.lab_ck['Supercruise Assist'].config(state='disabled')
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
 
@@ -890,6 +1072,7 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='active')
                 self.lab_ck['Supercruise Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
 
@@ -899,6 +1082,7 @@ class APGui:
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
                 self.lab_ck['Supercruise Assist'].config(state='disabled')
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.start_dss()
 
@@ -908,6 +1092,7 @@ class APGui:
                 self.lab_ck['Supercruise Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
 
         if self.checkboxvar['Enable Randomness'].get():
@@ -972,6 +1157,18 @@ class APGui:
             elif self.checkboxvar['Dock Assist'].get() == 0 and self.DOCK_A_running == True:
                 self.stop_dock_assist()
 
+        if field == 'Buy Commodities Test':
+            if self.checkboxvar['Buy Commodities Test'].get() == 1 and self.BUY_A_running == False:
+                self.start_buy_commodities_assist()
+            elif self.checkboxvar['Buy Commodities Test'].get() == 0 and self.BUY_A_running == True:
+                self.stop_buy_commodities_assist()
+
+        if field == 'Sell Commodities Test':
+            if self.checkboxvar['Sell Commodities Test'].get() == 1 and self.SELL_A_running == False:
+                self.start_sell_commodities_assist()
+            elif self.checkboxvar['Sell Commodities Test'].get() == 0 and self.SELL_A_running == True:
+                self.stop_sell_commodities_assist()
+
         if field == 'Debug Overlay':
             if self.checkboxvar['Debug Overlay'].get():
                 self.ed_ap.debug_overlay = True
@@ -1023,7 +1220,7 @@ class APGui:
 
     def gui_gen(self, win):
 
-        modes_check_fields = ('FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist', 'Robigo Assist', 'AFK Combat Assist', 'DSS Assist')
+        modes_check_fields = ('FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist', 'Trade Loop Assist', 'Robigo Assist', 'AFK Combat Assist', 'DSS Assist')
         autopilot_entry_fields = ('Sun Bright Threshold', 'Nav Align Tries', 'Jump Tries', 'Docking Retries', 'Wait For Autodock')
         buttons_entry_fields = ('Start FSD', 'Start SC', 'Start Robigo', 'Stop All')
         refuel_entry_fields = ('Refuel Threshold', 'Scoop Timeout', 'Fuel Threshold Abort')
@@ -1083,6 +1280,14 @@ class APGui:
         self.colonize_tab = ColonizeEditorTab(self.ed_ap, self.callback)
         self.colonize_tab.create_waypoints_tab(tab_colonize_editor)
         self.colonize_tab.frame.pack(fill="both", expand=True)
+
+        # === Trade Loops (Spansh round trips) ===
+        page_trade_loops = ttk.Frame(self._nb)
+        page_trade_loops.grid_columnconfigure(0, weight=1)
+        page_trade_loops.grid_rowconfigure(0, weight=1)
+        self._nb.add(page_trade_loops, text="Trade Loops")
+        self.trade_loops_tab = TradeLoopsTab(page_trade_loops, self.ed_ap, self)
+        self.trade_loops_tab.frame.pack(fill="both", expand=True)
 
         # === TCE Integration ===
         page_tce_integration = ttk.Frame(self._nb)
@@ -1332,8 +1537,94 @@ class APGui:
             text='Be in normal space near the station. Requires Docking Computer.'
         ).grid(row=1, column=0, padx=2, pady=2, sticky=tk.W)
 
+        # Buy commodities test (market open + buy only)
+        blk_buy_test = ttk.LabelFrame(page2, text="Buy Commodities Test", padding=(10, 5))
+        blk_buy_test.grid(row=3, column=0, columnspan=2, padx=10, pady=5, sticky="NSEW")
+        blk_buy_test.columnconfigure(1, weight=1)
+        self.buy_test_commodity = tk.StringVar(value='Agronomic Treatment')
+        self.buy_test_qty = tk.StringVar(value='1')
+        ttk.Label(blk_buy_test, text='Commodity:').grid(row=0, column=0, padx=2, pady=2, sticky=tk.W)
+        ttk.Entry(blk_buy_test, textvariable=self.buy_test_commodity).grid(
+            row=0, column=1, padx=2, pady=2, sticky="EW")
+        ttk.Label(blk_buy_test, text='Qty:').grid(row=0, column=2, padx=2, pady=2, sticky=tk.W)
+        ttk.Entry(blk_buy_test, textvariable=self.buy_test_qty, width=8).grid(
+            row=0, column=3, padx=2, pady=2, sticky=tk.W)
+        self.checkboxvar['Buy Commodities Test'] = tk.BooleanVar()
+        cb_buy_test = ttk.Checkbutton(
+            blk_buy_test,
+            text='Buy Commodities Test (open market + buy)',
+            variable=self.checkboxvar['Buy Commodities Test'],
+            command=(lambda field='Buy Commodities Test': self.check_cb(field)))
+        self.lab_ck['Buy Commodities Test'] = cb_buy_test
+        cb_buy_test.grid(row=1, column=0, columnspan=4, padx=2, pady=2, sticky=tk.W)
+        ToolTip(cb_buy_test, msg=self.tooltips['Buy Commodities Test'], delay=1.0, bg="#808080", fg="#FFFFFF")
+        ttk.Label(
+            blk_buy_test,
+            text='Must be docked. Uses Station Services OCR → Commodities Market → Buy.'
+        ).grid(row=2, column=0, columnspan=4, padx=2, pady=2, sticky=tk.W)
+
+        # Sell commodities test (market open + sell only)
+        blk_sell_test = ttk.LabelFrame(page2, text="Sell Commodities Test", padding=(10, 5))
+        blk_sell_test.grid(row=4, column=0, columnspan=2, padx=10, pady=5, sticky="NSEW")
+        blk_sell_test.columnconfigure(1, weight=1)
+        self.sell_test_commodity = tk.StringVar(value='Agronomic Treatment')
+        self.sell_test_qty = tk.StringVar(value='1')
+        ttk.Label(blk_sell_test, text='Commodity:').grid(row=0, column=0, padx=2, pady=2, sticky=tk.W)
+        ttk.Entry(blk_sell_test, textvariable=self.sell_test_commodity).grid(
+            row=0, column=1, padx=2, pady=2, sticky="EW")
+        ttk.Label(blk_sell_test, text='Qty:').grid(row=0, column=2, padx=2, pady=2, sticky=tk.W)
+        ttk.Entry(blk_sell_test, textvariable=self.sell_test_qty, width=8).grid(
+            row=0, column=3, padx=2, pady=2, sticky=tk.W)
+        self.checkboxvar['Sell Commodities Test'] = tk.BooleanVar()
+        cb_sell_test = ttk.Checkbutton(
+            blk_sell_test,
+            text='Sell Commodities Test (open market + sell)',
+            variable=self.checkboxvar['Sell Commodities Test'],
+            command=(lambda field='Sell Commodities Test': self.check_cb(field)))
+        self.lab_ck['Sell Commodities Test'] = cb_sell_test
+        cb_sell_test.grid(row=1, column=0, columnspan=4, padx=2, pady=2, sticky=tk.W)
+        ToolTip(cb_sell_test, msg=self.tooltips['Sell Commodities Test'], delay=1.0, bg="#808080", fg="#FFFFFF")
+        ttk.Label(
+            blk_sell_test,
+            text='Must be docked with that cargo. Qty 9999 = sell all of that commodity.'
+        ).grid(row=2, column=0, columnspan=4, padx=2, pady=2, sticky=tk.W)
+
+        # Nav panel find-station test (scroll/OCR list only)
+        blk_nav_find = ttk.LabelFrame(page2, text="Nav Find Station Test", padding=(10, 5))
+        blk_nav_find.grid(row=5, column=0, columnspan=2, padx=10, pady=5, sticky="NSEW")
+        blk_nav_find.columnconfigure(1, weight=1)
+        self.nav_find_station_var = tk.StringVar(value='Ito Landing')
+        self.nav_find_lock_var = tk.BooleanVar(value=False)
+        self._nav_find_busy = False
+        ttk.Label(blk_nav_find, text='Station:').grid(row=0, column=0, padx=2, pady=2, sticky=tk.W)
+        ttk.Entry(blk_nav_find, textvariable=self.nav_find_station_var).grid(
+            row=0, column=1, padx=2, pady=2, sticky="EW")
+        ttk.Checkbutton(
+            blk_nav_find,
+            text='Lock target when found',
+            variable=self.nav_find_lock_var,
+        ).grid(row=0, column=2, padx=6, pady=2, sticky=tk.W)
+        self.btn_nav_find = ttk.Button(
+            blk_nav_find,
+            text='Find in Navigation List',
+            command=self.run_nav_find_station_test,
+            style='Accent.TButton',
+        )
+        self.btn_nav_find.grid(row=1, column=0, columnspan=3, padx=2, pady=4, sticky=tk.W)
+        tip_nav_find = ToolTip(
+            self.btn_nav_find,
+            msg=self.tooltips['Nav Find Station Test'],
+            delay=1.0,
+            bg="#808080",
+            fg="#FFFFFF",
+        )
+        ttk.Label(
+            blk_nav_find,
+            text='In the target system (normal space or SC). Opens Nav → scrolls/OCR for the name.',
+        ).grid(row=2, column=0, columnspan=3, padx=2, pady=2, sticky=tk.W)
+
         blk_debug_buttons = ttk.Frame(page2)
-        blk_debug_buttons.grid(row=3, column=0, columnspan=2, padx=10, pady=5, sticky="NSEW")
+        blk_debug_buttons.grid(row=6, column=0, columnspan=2, padx=10, pady=5, sticky="NSEW")
         blk_debug_buttons.columnconfigure([0, 1], weight=1, minsize=100)
 
         self.checkboxvar['Debug Overlay'] = tk.BooleanVar()

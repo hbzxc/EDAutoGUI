@@ -69,6 +69,7 @@ elw.txt
 
 # ---- Waypoint runtime state ----
 waypoints/completed.json
+waypoints/trade_loop.json
 
 # ---- YOLO / ML local artifacts ----
 Yolo26/runs/

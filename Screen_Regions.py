@@ -429,8 +429,8 @@ def load_default_calib_data() -> dict[str, MyRegion]:
             "text": "The connected to text.",
             "readonly": False},
         "EDStationServicesInShip.commodities_market.subregion.title": {
-            "rect": [0.0, 0.0, 0.25, 0.1],
-            "text": "The title (station name).",
+            "rect": [0.0, 0.0, 0.40, 0.18],
+            "text": "Commodities Market header (COMMODITIES MARKET / station / ECONOMY).",
             "readonly": False},
         "EDStationServicesInShip.commodities_market.subregion.commodity_column": {
             "rect": [0.1575, 0.205, 0.4075, 1.0],

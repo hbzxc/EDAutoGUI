@@ -255,13 +255,14 @@ class OCR:
             pass
 
     @staticmethod
-    def get_highlighted_item_in_image(image, item: Quad) -> (MatLike, Quad):
+    def get_highlighted_item_in_image(image, item: Quad, prefer_top: bool = True) -> (MatLike, Quad):
         """ Attempts to find a selected item in an image. The selected item is identified by being solid orange or blue
         rectangle with dark text, instead of orange/blue text on a dark background.
         The image of the first item matching the criteria and minimum width and height is returned
         with x and y co-ordinates, otherwise None.
         @param item: A Quad representing the item in percent.
         @param image: The image to check.
+        @param prefer_top: Bias toward top-of-crop highlights (good for tab bars; bad for nav lists).
         @return: The highlighted image and the matching Quad position in percentage of the image size, or (None, None)
         """
         # Defensive: an empty / None image (e.g., screen capture failure) must not crash.
@@ -313,7 +314,9 @@ class OCR:
         # Prefer compact tab/row highlights. Contour order is unstable; "largest area"
         # alone can pick the long orange underline under the tab bar.
         candidates = []
-        min_w_px = img_w * min_w * 0.85
+        # Nav list rows (prefer_top=False) are very wide on ultrawide; tab highlights are narrower.
+        max_aspect = 40.0 if not prefer_top else 12.0
+        min_w_px = img_w * min_w * (0.5 if not prefer_top else 0.85)
         min_h_px = img_h * min_h * 0.85
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
@@ -321,13 +324,20 @@ class OCR:
             if w > min_w_px and h > min_h_px:
                 area = w * h
                 aspect = w / max(h, 1)
-                # Skip hairline underlines / full-width separators
-                if aspect > 12.0:
+                # Skip hairline underlines / separators (nav rows may be aspect 15–30)
+                if aspect > max_aspect:
+                    continue
+                # Skip ultra-short hairlines even if aspect is OK
+                if h < max(6, int(img_h * 0.015)):
                     continue
                 # Tab/row highlights are typically wider than tall
                 score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
-                # Prefer highlights nearer the top of the crop (tab bar)
-                score *= (1.0 + max(0.0, 1.0 - (y / max(img_h, 1))))
+                if not prefer_top and aspect >= 8.0:
+                    # Prefer full-width list selection bars
+                    score = area * 2.0
+                # Prefer highlights nearer the top of the crop (tab bar only)
+                if prefer_top:
+                    score *= (1.0 + max(0.0, 1.0 - (y / max(img_h, 1))))
                 candidates.append((score, area, x, y, w, h))
 
         if candidates:
@@ -371,13 +381,16 @@ class OCR:
         contours, _ = cv2.findContours(opening, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         candidates = []
-        min_w_px = img_w * min_w * 0.85
+        # Include wide list rows (ultrawide) as well as compact action buttons
+        min_w_px = img_w * min_w * 0.5
         min_h_px = img_h * min_h * 0.85
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
             if w > min_w_px and h > min_h_px:
                 aspect = w / max(h, 1)
-                if aspect > 12.0:
+                if aspect > 40.0:
+                    continue
+                if h < max(6, int(img_h * 0.015)):
                     continue
                 area = w * h
                 score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
@@ -441,7 +454,7 @@ class OCR:
         found, results = self.is_text_in_image(text, img)
         return found, results
 
-    def is_text_in_image(self, text, image, name='') -> (bool, str):
+    def is_text_in_image(self, text, image, name='', min_similarity: float = 0.7) -> (bool, str):
         """ Does the image include the text being checked for. The image does not need
         to include highlighted areas.
         Checks if text exists in an image using OCR.
@@ -449,6 +462,7 @@ class OCR:
         @param name: A name for the image for logging/debug purposes.
         @param text: The text to check for.
         @param image: The image to check.
+        @param min_similarity: Fuzzy match threshold for truncated/mangled HUD OCR.
         @return: True with the string of results, or False with the string of results.
         """
         if image is None or getattr(image, 'size', 0) == 0:
@@ -456,7 +470,9 @@ class OCR:
             return None, ""
 
         ocr_textlist = self.image_simple_ocr(image, name)
-        # print(str(ocr_textlist))
+        if ocr_textlist is None:
+            logger.debug(f"Did not find '{text}' text in item text 'None'.")
+            return False, ""
 
         # PaddleOCR has difficulty detecting spaces, so strip out spaces for the compare
         text_ns = text.replace(' ', '').upper()
@@ -465,9 +481,48 @@ class OCR:
         if text_ns in ocr_textlist_ns:
             logger.debug(f"Found '{text}' text in item text '{str(ocr_textlist)}'.")
             return True, str(ocr_textlist)
-        else:
-            logger.debug(f"Did not find '{text}' text in item text '{str(ocr_textlist)}'.")
-            return False, str(ocr_textlist)
+
+        # Fuzzy / truncated match — ED HUD fonts often drop trailing letters
+        # (e.g. CONNECTED -> CONNECT, COMMODITIES -> COMMODITIE).
+        tokens = [str(t).strip() for t in ocr_textlist if str(t).strip()]
+        joined = ' '.join(tokens)
+        compare = list(tokens)
+        if joined and joined not in tokens:
+            compare.append(joined)
+
+        best_sim = 0.0
+        for sample in compare:
+            sample_u = sample.upper().replace(' ', '')
+            if len(sample_u) < 3:
+                continue
+            # Meaningful truncated prefix/suffix of the target (CONNECT ⊂ CONNECTED)
+            min_prefix = max(4, int(len(text_ns) * 0.6))
+            if len(sample_u) >= min_prefix and (
+                text_ns.startswith(sample_u) or sample_u.startswith(text_ns)
+            ):
+                logger.debug(
+                    f"Found '{text}' via prefix match '{sample}' in item text '{str(ocr_textlist)}'."
+                )
+                return True, str(ocr_textlist)
+            if min(len(sample_u), len(text_ns)) >= 4 and (
+                sample_u in text_ns or text_ns in sample_u
+            ):
+                logger.debug(
+                    f"Found '{text}' via containment in '{sample}' / item text '{str(ocr_textlist)}'."
+                )
+                return True, str(ocr_textlist)
+            sim = self.string_similarity(text, sample)
+            if sim > best_sim:
+                best_sim = sim
+
+        if best_sim >= min_similarity:
+            logger.debug(
+                f"Found '{text}' via similarity {best_sim:.2f} in item text '{str(ocr_textlist)}'."
+            )
+            return True, str(ocr_textlist)
+
+        logger.debug(f"Did not find '{text}' text in item text '{str(ocr_textlist)}'.")
+        return False, str(ocr_textlist)
 
     def select_item_in_list(self, text, region, keys, quad: Quad, name='') -> bool:
         """ Attempt to find the item by text in a list defined by the region.

@@ -88,18 +88,21 @@ class MarketParser:
             # logger.debug(f'Market.json mod timestamp {self.last_mod_time} unchanged.')
             return self.current_data
 
-        # Read file
-        backoff = 1
-        while True:
+        # Read file (bounded retries — never hang forever on a locked Market.json)
+        backoff = 0.25
+        data = None
+        for attempt in range(8):
             try:
                 with open(self.file_path, 'r', encoding='utf-8') as file:
                     data = json.load(file)
                     break
             except Exception as e:
-                logger.debug('An error occurred reading Market.json file. File may be open.')
+                logger.debug(f'Error reading Market.json (attempt {attempt + 1}/8): {e}')
                 sleep(backoff)
-                logger.debug('Attempting to re-read Market.json file after delay.')
-                backoff *= 2
+                backoff = min(backoff * 2, 2.0)
+        if data is None:
+            logger.warning('Failed to read Market.json after retries; returning last known data.')
+            return self.current_data
 
         # Store data
         self.current_data = data
@@ -107,6 +110,68 @@ class MarketParser:
         #logger.debug(f'Market.json mod timestamp {self.last_mod_time} updated.')
         # print(json.dumps(data, indent=4))
         return data
+
+    def force_reread(self) -> dict | None:
+        """Invalidate mtime cache and re-read Market.json."""
+        self.last_mod_time = None
+        return self.get_market_data()
+
+    def _station_matches(self, data: dict | None, expected_station: str | None) -> bool:
+        if data is None:
+            return False
+        stn = (data.get('StationName') or '').upper()
+        exp = (expected_station or '').upper()
+        if not stn:
+            return False
+        if not exp:
+            return bool(data.get('Items'))
+        return stn == exp or exp.endswith(stn) or stn.endswith(exp)
+
+    def wait_for_update(
+        self,
+        old_timestamp: str = '',
+        timeout: float = 45.0,
+        expected_station: str | None = None,
+    ) -> bool:
+        """Wait until Market.json timestamp changes (ED wrote a fresh market dump).
+
+        Returns True if an update was seen. Opening the commodities market does not
+        always rewrite Market.json when data for this station is already present —
+        after a short grace period we accept matching station data so trade can proceed.
+        """
+        start = time.time()
+        old_mtime = self.last_mod_time
+        # Prefer a real update, but don't hang forever on unchanged timestamps
+        grace = min(5.0, timeout)
+        while (time.time() - start) < timeout:
+            data = self.force_reread()
+            if data is not None:
+                ts = data.get('timestamp', '')
+                mtime = self.last_mod_time
+                if ts and ts != old_timestamp:
+                    logger.info(f'Market.json updated: {old_timestamp} -> {ts}')
+                    return True
+                if old_mtime is not None and mtime is not None and mtime != old_mtime and ts:
+                    logger.info(f'Market.json mtime changed with timestamp {ts}')
+                    return True
+                # Already have this station's market dump and no rewrite came — proceed
+                if (time.time() - start) >= grace and self._station_matches(data, expected_station):
+                    logger.info(
+                        f'Market.json unchanged after {grace:.0f}s; '
+                        f'using existing data for {data.get("StationName")}'
+                    )
+                    return True
+            sleep(0.5)
+
+        data = self.force_reread()
+        if self._station_matches(data, expected_station):
+            logger.warning(
+                f'Market.json did not change within {timeout}s; '
+                f'using existing data for {(data or {}).get("StationName")}'
+            )
+            return True
+        logger.error(f'Market.json wait timed out after {timeout}s')
+        return False
 
     def get_sellable_items(self, cargo_parser) -> list | None:
         """ Get a list of items that can be sold to the station.

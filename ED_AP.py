@@ -151,10 +151,17 @@ class EDAutopilot:
         self.sc_assist_enabled = False
         self.afk_combat_assist_enabled = False
         self.waypoint_assist_enabled = False
+        self.trade_loop_assist_enabled = False
         self.robigo_assist_enabled = False
         self.dss_assist_enabled = False
         self.single_waypoint_enabled = False
         self.dock_assist_enabled = False
+        self.buy_commodities_assist_enabled = False
+        self._buy_test_commodity = ''
+        self._buy_test_qty = 1
+        self.sell_commodities_assist_enabled = False
+        self._sell_test_commodity = ''
+        self._sell_test_qty = 1
 
         # Create instance of each of the needed Classes
         self.scr = Screen.Screen(cb)
@@ -222,6 +229,8 @@ class EDAutopilot:
         # self._nav_cor_y = 0.0  # Nav Point correction to yaw
         self.target_align_outer_lim = 1.0  # In deg. Anything outside of this range will cause alignment.
         self.target_align_inner_lim = 0.5  # In deg. Will stop alignment when in this range.
+        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.7))
+        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', True))
         self.debug_show_compass_overlay = False
         self.debug_show_target_overlay = False
 
@@ -374,6 +383,8 @@ class EDAutopilot:
             "DisengageUseMatch": False,  # For 'Disengage' use old image match instead of OCR
             "target_align_outer_lim": 1.0,  # For test
             "target_align_inner_lim": 0.5,  # For test
+            "AlignCommandGain": 0.7,  # Fraction of error to command per align step (damps overshoot)
+            "AlignSelfCalibrate": True,  # On overshoot: update RPY curves + reverse-correct
             "Debug_ShowCompassOverlay": False,  # For test
             "Debug_ShowTargetOverlay": False,  # For test
             "GalMap_SystemSelectDelay": 0.5,  # Delay selecting the system when in galaxy map
@@ -397,6 +408,25 @@ class EDAutopilot:
             "AutolaunchClearTimeout": 90.0,
             "AutolaunchMinDelay": 8.0,
             "AutolaunchClearExtraDelay": 3.0,
+            # Trade loop finder (Spansh)
+            "TradeJumpRange": 0.0,  # 0 = use Loadout MaxJumpRange
+            "TradeLoopDefaultJumpRange": 30.0,  # fallback if Loadout range unknown
+            "TradeLoopMaxJumps": 1,  # Max FSD jumps to sell station (1–5); still one buy→sell leg
+            "TradeLoopMaxArrivalLs": 0.0,  # Max sell-station distance-to-arrival in LS (0 = no limit)
+            "TradeLoopMinProfitPerTon": 1000,
+            "TradeLoopResultLimit": 15,
+            "TradeLoopCommodityQueries": 10,  # How many local buyables to query on Spansh sell search
+            "TradeLoopParallelQueries": 6,  # Concurrent Spansh /commodity/sell requests
+            "TradeLoopEnrichTradeRoute": False,  # Slow polled /trade/route job; off by default
+            "TradeLoopAllowPlanetary": False,
+            "TradeLoopAllowAsteroidBase": False,  # Often hidden by Nav filters; OCR can't target them
+            "TradeLoopAllowPlayerOwned": False,
+            "NavPanelMaxScrollRows": 100,  # legacy
+            "NavPanelMaxScrollPages": 12,  # Full-panel OCR pages while searching
+            "NavPanelPageStep": 6,  # Discrete UI_Down taps between page OCRs (commodities-style)
+            "NavPanelScrollTopHold": 2.0,  # Timed Up hold to reach list top
+            "NavPanelFineSelectSteps": 18,  # Row steps after name is visible
+            "TradeLoopAllowPermit": True,
         }
         # NOTE!!! When adding a new config value above, add the same after read_config() to set
         # a default value or an error will occur reading the new value!
@@ -535,12 +565,18 @@ class EDAutopilot:
                 ap_mode = "SC Assist"
             elif self.waypoint_assist_enabled:
                 ap_mode = "Waypoint Assist"
+            elif self.trade_loop_assist_enabled:
+                ap_mode = "Trade Loop Assist"
             elif self.afk_combat_assist_enabled:
                 ap_mode = "AFK Combat Assist"
             elif self.dss_assist_enabled:
                 ap_mode = "DSS Assist"
             elif self.dock_assist_enabled:
                 ap_mode = "Dock Assist"
+            elif self.buy_commodities_assist_enabled:
+                ap_mode = "Buy Commodities Test"
+            elif self.sell_commodities_assist_enabled:
+                ap_mode = "Sell Commodities Test"
 
             ship_state = self.jn.ship_state()['status']
             if ship_state is None:
@@ -581,6 +617,8 @@ class EDAutopilot:
 
         self.target_align_outer_lim = self.config['target_align_outer_lim']
         self.target_align_inner_lim = self.config['target_align_inner_lim']
+        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.7))
+        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', True))
 
         self.cv_view = self.config['Enable_CV_View']
         self.debug_show_compass_overlay = self.config['Debug_ShowCompassOverlay']
@@ -1564,8 +1602,12 @@ class EDAutopilot:
         """Wait until Advanced Docking Computer has cleared the station before we boost.
 
         FlagsDocked clears as soon as the pad releases you — still inside the mailslot.
-        ADC keeps gear down through the slot and retracts when clear; that is our signal.
-        Keep throttle at 0 so we do not fight or boost through the station.
+        Landing-gear alone is unreliable: Status often reports gear already up at pad
+        release while ADC is still flying the Orbis/Coriolis slot (seen at Jameson).
+
+        Prefer journal leaving `in_undocking` (Music DockingComputer → NoTrack/Exploration
+        → ship status `in_space`), which is when ADC finishes. Also accept gear-down→up
+        if we observe that transition. Keep throttle at 0 the whole time.
         """
         timeout = float(self.config.get('AutolaunchClearTimeout', 90.0))
         min_delay = float(self.config.get('AutolaunchMinDelay', 8.0))
@@ -1575,18 +1617,57 @@ class EDAutopilot:
         self.update_ap_status("Waiting for Auto Launch clear")
         self.ap_ckb('log+vce', 'Waiting to clear station')
         start = time.time()
+        saw_gear_down = bool(self.status.get_flag(FlagsLandingGearDown))
+        cleared = False
+        clear_reason = ''
 
-        if self.status.get_flag(FlagsLandingGearDown):
-            logger.info('Auto Launch: landing gear down — waiting for retract (clear of station)')
-            cleared = self.status.wait_for_flag_off(FlagsLandingGearDown, timeout=timeout)
-            if not cleared:
-                logger.warning(
-                    f'Auto Launch: landing gear still down after {timeout}s; proceeding anyway'
-                )
-            else:
-                logger.info('Auto Launch: landing gear up — clear of station')
+        if saw_gear_down:
+            logger.info('Auto Launch: landing gear down — waiting for ADC clear')
         else:
-            logger.info('Auto Launch: landing gear already up; applying minimum departure delay')
+            logger.info(
+                'Auto Launch: landing gear up at pad release — waiting for journal '
+                'in_space (ADC Music end), not treating gear as clear'
+            )
+
+        last_throttle_zero = start
+        while (time.time() - start) < timeout:
+            # Keep throttle parked without spamming SetSpeedZero every poll
+            if (time.time() - last_throttle_zero) >= 5.0:
+                self.set_throttle_0()
+                last_throttle_zero = time.time()
+
+            jn_status = self.jn.ship_state().get('status')
+            gear_down = bool(self.status.get_flag(FlagsLandingGearDown))
+            if gear_down:
+                saw_gear_down = True
+
+            # ADC finished: Music left DockingComputer → journal in_space
+            if jn_status in ('in_space', 'in_supercruise') and not gear_down:
+                cleared = True
+                clear_reason = f'journal {jn_status}'
+                break
+
+            # Observed gear-down during launch, now retracted (ADC clear)
+            if saw_gear_down and not gear_down and jn_status in (
+                'in_undocking', 'starting_undocking', 'in_space', 'in_supercruise', None
+            ):
+                # Require a real gear-down sighting mid-launch + brief settle so pad-release
+                # flicker cannot count as clear.
+                if (time.time() - start) >= 2.0:
+                    cleared = True
+                    clear_reason = 'landing gear retracted'
+                    break
+
+            sleep(0.5)
+
+        if cleared:
+            logger.info(f'Auto Launch: clear of station ({clear_reason})')
+        else:
+            logger.warning(
+                f'Auto Launch: clear wait timed out after {timeout}s '
+                f'(jn={self.jn.ship_state().get("status")}, '
+                f'gear_down={self.status.get_flag(FlagsLandingGearDown)}); proceeding anyway'
+            )
 
         elapsed = time.time() - start
         if elapsed < min_delay:
@@ -2014,6 +2095,60 @@ class EDAutopilot:
             self.ap_ckb('log', 'Target Align failed - target not found')
             return ScTargetAlignReturn.Lost
 
+        align_gain = max(0.1, min(1.0, float(getattr(self, 'align_command_gain', 0.7))))
+        self_cal = bool(getattr(self, 'align_self_calibrate', True))
+        reverse_gain = 0.5
+
+        def _apply_pit_bias(raw_off: CompassTargetOffset) -> CompassTargetOffset:
+            o = raw_off.copy()
+            o['pit'] = o['pit'] - target_align_pit_off
+            return o
+
+        def _handle_axis_overshoot(
+            axis: str,
+            before_err: float,
+            after_off: CompassTargetOffset | None,
+            commanded: float,
+        ) -> CompassTargetOffset | None:
+            """If sign flipped, learn rate into ship curve and reverse-correct."""
+            if after_off is None:
+                return None
+            after_err = after_off['pit'] if axis == 'pit' else after_off['yaw']
+            # Overshoot: error crossed zero
+            if not (before_err != 0.0 and after_err != 0.0 and (before_err > 0) != (after_err > 0)):
+                return after_off
+            if not self_cal:
+                return after_off
+
+            htime = float(getattr(self.ship_control, 'last_htime', 0.0) or 0.0)
+            act_ang = abs(before_err - after_err)
+            if htime > 1e-3 and act_ang > 0.05:
+                rate = act_ang / htime
+                logger.info(
+                    f"Align overshoot {axis}: before={before_err:.2f} after={after_err:.2f} "
+                    f"cmd={commanded:.2f} → rate={rate:.2f} deg/s"
+                )
+                self.ap_ckb('log', f"Align self-cal {axis}: {rate:.1f} deg/s (overshoot)")
+                if axis == 'pit':
+                    self.ship_control.add_to_pitch_curve(act_ang, rate)
+                    self.ship_control.add_to_pitch_curve(abs(commanded), rate)
+                else:
+                    self.ship_control.add_to_yaw_curve(act_ang, rate)
+                    self.ship_control.add_to_yaw_curve(abs(commanded), rate)
+                self.ship_control.persist_rpy_curves()
+
+            # Reverse-correct remaining error with reduced gain
+            if abs(after_err) > target_align_inner_lim:
+                rev = after_err * reverse_gain
+                logger.debug(f"Align reverse-correct {axis}: {rev:.2f}")
+                if axis == 'pit':
+                    raw = self.ship_control.pitch_up_down(rev, auto_tune=False, cur_deg=after_err)
+                else:
+                    raw = self.ship_control.yaw_right_left(rev, auto_tune=False, cur_deg=after_err)
+                if raw:
+                    return _apply_pit_bias(raw)
+            return after_off
+
         # We have Target or Compass. Are we close to Target?
         while ((abs(off['yaw']) > target_align_outer_lim) or
                (abs(off['pit']) > target_align_outer_lim)):
@@ -2034,73 +2169,75 @@ class EDAutopilot:
                 self.overlay.overlay_remove_floating_text('target_rpy')
                 self.overlay.overlay_paint()
 
-            # Calc pitch time based on nav point location
-            logger.debug(f"sc_target_align before: pit: {off['pit']} yaw: {off['yaw']} ")
+            logger.debug(
+                f"sc_target_align before: pit: {off['pit']} yaw: {off['yaw']} "
+                f"(gain={align_gain:.2f} self_cal={self_cal})"
+            )
 
-            # p_deg = 0.0
+            # --- Pitch (gain-scaled), then remasure before yaw ---
             if abs(off['pit']) > target_align_outer_lim:
-                # p_deg = off['pit']
-                # self.ship_control.pitch_up_down(p_deg)
-                self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'])
-
-            # Calc yaw time based on nav point location
-            # y_deg = 0.0
-            if abs(off['yaw']) > target_align_outer_lim:
-                # y_deg = off['yaw']
-                # self.ship_control.yaw_right_left(y_deg)
-                self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'])
-
-            # Check Target and Compass
-            tar_off2 = self.get_compass_target_offset()
-            if tar_off2:
-                off = tar_off2
-                logger.debug(f"sc_target_align after: pit:{off['pit']} yaw: {off['yaw']} ")
-                # Apply offset to keep target above center
-                off['pit'] = off['pit'] - target_align_pit_off
-                # Check if Target is now behind us (tar_behind is bool)
-                if tar_off2.get('tar_behind'):
+                before_pit = off['pit']
+                cmd_pit = before_pit * align_gain
+                pit_raw = self.ship_control.pitch_up_down(
+                    cmd_pit, auto_tune=self.auto_tune_rpy, cur_deg=before_pit
+                )
+                if pit_raw is None:
+                    logger.debug("sc_target_align lost target after pitch")
+                    self.bump_telemetry('target_lost')
+                    self.ap_ckb('log', 'Target Align failed - lost target.')
+                    return ScTargetAlignReturn.Lost
+                if pit_raw.get('tar_behind'):
                     self.bump_telemetry('target_lost')
                     self.ap_ckb('log', 'Target is behind us')
                     return ScTargetAlignReturn.Lost
+                off = _apply_pit_bias(pit_raw)
+                off = _handle_axis_overshoot('pit', before_pit, off, cmd_pit) or off
 
-            if tar_off1 and tar_off2:
-                # Check diff from before and after movement
-                # TODO - At some point check/increase the RPY if we overshoot?
-                pit_delta = tar_off2['pit'] - tar_off1['pit']
-                yaw_delta = tar_off2['yaw'] - tar_off1['yaw']
+            # --- Yaw using post-pitch offset ---
+            if abs(off['yaw']) > target_align_outer_lim:
+                before_yaw = off['yaw']
+                cmd_yaw = before_yaw * align_gain
+                yaw_raw = self.ship_control.yaw_right_left(
+                    cmd_yaw, auto_tune=self.auto_tune_rpy, cur_deg=before_yaw
+                )
+                if yaw_raw is None:
+                    logger.debug("sc_target_align lost target after yaw")
+                    self.bump_telemetry('target_lost')
+                    self.ap_ckb('log', 'Target Align failed - lost target.')
+                    return ScTargetAlignReturn.Lost
+                if yaw_raw.get('tar_behind'):
+                    self.bump_telemetry('target_lost')
+                    self.ap_ckb('log', 'Target is behind us')
+                    return ScTargetAlignReturn.Lost
+                off = _apply_pit_bias(yaw_raw)
+                off = _handle_axis_overshoot('yaw', before_yaw, off, cmd_yaw) or off
 
-            if tar_off2:
-                # Store current offsets
-                tar_off1 = tar_off2.copy()
-
-            # Check if target occluded
-            if tar_off2 and tar_off2['tar_occ']:
-                self.bump_telemetry('occluded')
-                self.occluded_reposition(scr_reg)
-                self.ap_ckb('log+vce', 'Target Align')
-
-            # check for SC Disengage
-            if self._sc_disengage_active:
-                self.stop_sco_monitoring()
-                return ScTargetAlignReturn.Disengage
-
-            # Check if target is outside the target region (behind us) and break loop
+            # Final remasure for loop condition / occlusion
+            tar_off2 = self.get_compass_target_offset()
             if tar_off2 is None:
                 logger.debug("sc_target_align lost target")
                 self.bump_telemetry('target_lost')
                 self.ap_ckb('log', 'Target Align failed - lost target.')
                 return ScTargetAlignReturn.Lost
 
-        # # We are aligned, so define the navigation correction as the current offset. This won't be 100% accurate, but
-        # # will be within a few degrees.
-        # if tar_off1 and nav_off1:
-        #     self._nav_cor_x = self._nav_cor_x + nav_off1['x']
-        #     self._nav_cor_y = self._nav_cor_y + nav_off1['y']
-        # elif tar_off2 and nav_off2:
-        #     self._nav_cor_x = self._nav_cor_x + nav_off2['x']
-        #     self._nav_cor_y = self._nav_cor_y + nav_off2['y']
+            off = _apply_pit_bias(tar_off2)
+            logger.debug(f"sc_target_align after: pit:{off['pit']} yaw: {off['yaw']} ")
+            if tar_off2.get('tar_behind'):
+                self.bump_telemetry('target_lost')
+                self.ap_ckb('log', 'Target is behind us')
+                return ScTargetAlignReturn.Lost
 
-        # self.ap_ckb('log', 'Target Align complete.')
+            tar_off1 = tar_off2.copy()
+
+            if tar_off2.get('tar_occ'):
+                self.bump_telemetry('occluded')
+                self.occluded_reposition(scr_reg)
+                self.ap_ckb('log+vce', 'Target Align')
+
+            if self._sc_disengage_active:
+                self.stop_sco_monitoring()
+                return ScTargetAlignReturn.Disengage
+
         return ScTargetAlignReturn.Found
 
     def occluded_reposition(self, scr_reg):
@@ -3045,6 +3182,33 @@ class EDAutopilot:
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.waypoint_assist_enabled = enable
 
+    def set_trade_loop_assist(self, enable=True):
+        """Run the loaded trade_loop.json waypoints (Nav Panel OCR station targeting)."""
+        if not enable and self.trade_loop_assist_enabled:
+            if self.ap_thread is not None and self.ap_thread.is_alive():
+                self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
+        self.trade_loop_assist_enabled = enable
+
+    def ensure_trade_loop_waypoints(self, filepath: str = './waypoints/trade_loop.json') -> bool:
+        """Load trade_loop.json if present; return True when waypoints are ready."""
+        import os
+        if not os.path.exists(filepath):
+            self.ap_ckb('log', f'Trade Loop Assist: missing {filepath}. Apply a loop on the Trade Loops tab first.')
+            return False
+        ok = self.waypoint.load_waypoint_file(filepath)
+        if not ok:
+            self.ap_ckb('log', f'Trade Loop Assist: failed to load {filepath}')
+            return False
+        self.config['WaypointFilepath'] = filepath
+        # Clear completed so REPEAT loops can run again after a previous pass
+        for key, wp in self.waypoint.waypoints.items():
+            if key == 'GlobalShoppingList':
+                continue
+            if isinstance(wp, dict) and 'Completed' in wp:
+                wp['Completed'] = False
+        self.waypoint.write_waypoints(data=None, filename=filepath)
+        return True
+
     def set_robigo_assist(self, enable=True):
         if not enable and self.robigo_assist_enabled:
             if self.ap_thread is not None and self.ap_thread.is_alive():
@@ -3071,6 +3235,38 @@ class EDAutopilot:
         self._single_waypoint_station = station
         self.single_waypoint_enabled = enable
 
+    def test_nav_find_station(self, station_name: str, lock: bool = False) -> bool:
+        """Debug/test: open Nav Panel Navigation tab and scroll/OCR for station_name.
+
+        @param station_name: Exact station name as shown in the nav list (OCR fuzzy-matched).
+        @param lock: If True, also UI_Select twice to lock destination (same as lock_destination).
+        @return: True if the station row was found (and locked when requested).
+        """
+        name = (station_name or '').strip()
+        if not name:
+            self.ap_ckb('log', 'Nav Find Station Test: enter a station name first.')
+            return False
+
+        self.ap_ckb('log+vce', f'Nav Find Station Test: looking for {name}')
+        self.update_ap_status(f'Nav find: {name}')
+        opened = self.nav_panel.show_navigation_tab()
+        if not opened:
+            self.ap_ckb('log', 'Nav Find Station Test: failed to open Navigation tab.')
+            return False
+
+        found = self.nav_panel.find_destination_in_list(name)
+        if found and lock:
+            self.keys.send('UI_Select', repeat=2)
+            self.ap_ckb('log', f'Nav Find Station Test: locked {name}')
+        elif found:
+            self.ap_ckb('log', f'Nav Find Station Test: found {name} (not locked)')
+        else:
+            self.ap_ckb('log', f'Nav Find Station Test: did not find {name}')
+
+        self.nav_panel.hide_panel()
+        self.update_ap_status('Idle')
+        return found
+
     def set_dock_assist(self, enable=True):
         """Enable/disable docking-only test assist."""
         if not enable and self.dock_assist_enabled:
@@ -3096,6 +3292,153 @@ class EDAutopilot:
         self.ship_control.goto_cockpit_view()
         self.dock()
         self.ap_ckb('log+vce', 'Dock Assist complete')
+
+    def set_buy_commodities_assist(self, enable=True, commodity: str = '', qty: int = 1):
+        """Enable/disable buy-commodities-only test assist."""
+        if not enable and self.buy_commodities_assist_enabled:
+            if self.ap_thread is not None and self.ap_thread.is_alive():
+                self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
+        if enable:
+            self._buy_test_commodity = (commodity or '').strip()
+            try:
+                self._buy_test_qty = max(1, int(qty))
+            except (TypeError, ValueError):
+                self._buy_test_qty = 1
+        self.buy_commodities_assist_enabled = enable
+
+    def buy_commodities_assist(self):
+        """Open Commodities Market and buy one commodity — for Debug/Test only. Must be docked."""
+        from time import sleep as _sleep
+
+        self.update_ap_status("Buy Commodities Test")
+        name = self._buy_test_commodity
+        qty = self._buy_test_qty
+        self.ap_ckb('log+vce', f'Starting Buy Commodities Test: {qty} x {name}')
+
+        if not name:
+            self.ap_ckb('log', 'Buy Commodities Test aborted: no commodity name.')
+            return
+
+        if not (self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded)):
+            self.ap_ckb('log', 'Buy Commodities Test aborted: not docked.')
+            return
+
+        services = self.jn.ship_state().get('StationServices')
+        if services is not None and 'commodities' not in services:
+            self.ap_ckb('log', 'Buy Commodities Test aborted: no commodities market here.')
+            return
+
+        set_focus_elite_window()
+        market_parser = self.waypoint.market_parser
+        market_time_old = ''
+        data = market_parser.force_reread()
+        if data is not None:
+            market_time_old = data.get('timestamp', '')
+
+        opened = self.stn_svcs_in_ship.goto_commodities_market()
+        if not opened:
+            self.ap_ckb('log', 'Buy Commodities Test failed: could not open Commodities Market.')
+            return
+
+        self.ap_ckb('log+vce', 'Downloading commodities data from market.')
+        cur_station = (self.jn.ship_state().get('cur_station') or '').upper()
+        timeout = float(self.config.get('MarketDownloadTimeout', 45.0))
+        if not market_parser.wait_for_update(
+            old_timestamp=market_time_old,
+            timeout=timeout,
+            expected_station=cur_station,
+        ):
+            self.ap_ckb('log', 'Buy Commodities Test failed: Market.json did not update in time.')
+            return
+
+        cargo_capacity = self.jn.ship_state().get('cargo_capacity') or 0
+        curr_cargo_qty = int(self.status.get_cleaned_data().get('Cargo') or 0)
+        free_cargo = max(0, cargo_capacity - curr_cargo_qty)
+        self.ap_ckb('log', f'Free cargo: {free_cargo} (capacity {cargo_capacity})')
+        if free_cargo <= 0:
+            self.ap_ckb('log', 'Buy Commodities Test aborted: no free cargo space.')
+            return
+
+        self.stn_svcs_in_ship.commodities_market.select_buy(self.keys)
+        result, bought = self.stn_svcs_in_ship.commodities_market.buy_commodity(
+            self.keys, name, qty, free_cargo
+        )
+        self.ap_ckb('log+vce', f'Buy Commodities Test done: bought {bought} of {name} (ok={result})')
+        _sleep(1.0)
+        self.ship_control.goto_cockpit_view()
+
+    def set_sell_commodities_assist(self, enable=True, commodity: str = '', qty: int = 1):
+        """Enable/disable sell-commodities-only test assist."""
+        if not enable and self.sell_commodities_assist_enabled:
+            if self.ap_thread is not None and self.ap_thread.is_alive():
+                self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
+        if enable:
+            self._sell_test_commodity = (commodity or '').strip()
+            try:
+                self._sell_test_qty = max(1, int(qty))
+            except (TypeError, ValueError):
+                self._sell_test_qty = 1
+        self.sell_commodities_assist_enabled = enable
+
+    def sell_commodities_assist(self):
+        """Open Commodities Market and sell one commodity — for Debug/Test only. Must be docked."""
+        from time import sleep as _sleep
+
+        self.update_ap_status("Sell Commodities Test")
+        name = self._sell_test_commodity
+        qty = self._sell_test_qty
+        self.ap_ckb('log+vce', f'Starting Sell Commodities Test: {qty} x {name}')
+
+        if not name:
+            self.ap_ckb('log', 'Sell Commodities Test aborted: no commodity name.')
+            return
+
+        if not (self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded)):
+            self.ap_ckb('log', 'Sell Commodities Test aborted: not docked.')
+            return
+
+        services = self.jn.ship_state().get('StationServices')
+        if services is not None and 'commodities' not in services:
+            self.ap_ckb('log', 'Sell Commodities Test aborted: no commodities market here.')
+            return
+
+        set_focus_elite_window()
+        market_parser = self.waypoint.market_parser
+        cargo_parser = self.waypoint.cargo_parser
+        market_time_old = ''
+        data = market_parser.force_reread()
+        if data is not None:
+            market_time_old = data.get('timestamp', '')
+
+        opened = self.stn_svcs_in_ship.goto_commodities_market()
+        if not opened:
+            self.ap_ckb('log', 'Sell Commodities Test failed: could not open Commodities Market.')
+            return
+
+        self.ap_ckb('log+vce', 'Downloading commodities data from market.')
+        cur_station = (self.jn.ship_state().get('cur_station') or '').upper()
+        timeout = float(self.config.get('MarketDownloadTimeout', 45.0))
+        if not market_parser.wait_for_update(
+            old_timestamp=market_time_old,
+            timeout=timeout,
+            expected_station=cur_station,
+        ):
+            self.ap_ckb('log', 'Sell Commodities Test failed: Market.json did not update in time.')
+            return
+
+        cargo_parser.get_cargo_data()
+        cargo_item = cargo_parser.get_item(name)
+        if cargo_item is None:
+            self.ap_ckb('log', f'Sell Commodities Test aborted: no {name} in cargo.')
+            return
+
+        self.stn_svcs_in_ship.commodities_market.select_sell(self.keys)
+        result, sold = self.stn_svcs_in_ship.commodities_market.sell_commodity(
+            self.keys, name, qty, cargo_parser
+        )
+        self.ap_ckb('log+vce', f'Sell Commodities Test done: sold {sold} of {name} (ok={result})')
+        _sleep(1.0)
+        self.ship_control.goto_cockpit_view()
 
     def set_cv_view(self, enable=True, x=0, y=0):
         self.cv_view = enable
@@ -3268,6 +3611,33 @@ class EDAutopilot:
                 self.ap_ckb('waypoint_stop')
                 self.update_overlay()
 
+            elif self.trade_loop_assist_enabled:
+                logger.debug("Running trade_loop_assist")
+                set_focus_elite_window()
+                self.update_overlay()
+                self.jump_cnt = 0
+                self.refuel_cnt = 0
+                self.total_dist_jumped = 0
+                self.total_jumps = 0
+                try:
+                    if not self.ensure_trade_loop_waypoints():
+                        raise EDAP_Interrupt
+                    self.update_ap_status("Trade Loop Assist")
+                    self.ap_ckb('log+vce', 'Trade Loop Assist start (Nav Panel OCR stations)')
+                    self.waypoint_assist(self.keys, self.scrReg)
+                except EDAP_Interrupt:
+                    logger.debug("Caught stop exception (trade loop)")
+                    self.keys.release_all_keys()
+                except Exception as e:
+                    print("Trapped generic:" + str(e))
+                    logger.debug("Trade Loop Assist trapped generic:" + str(e))
+                    traceback.print_exc()
+
+                self.stop_sco_monitoring()
+                self.trade_loop_assist_enabled = False
+                self.ap_ckb('trade_loop_stop')
+                self.update_overlay()
+
             elif self.robigo_assist_enabled:
                 logger.debug("Running robigo_assist")
                 set_focus_elite_window()
@@ -3356,6 +3726,44 @@ class EDAutopilot:
 
                 self.dock_assist_enabled = False
                 self.ap_ckb('dock_stop')
+                self.update_overlay()
+
+            elif self.buy_commodities_assist_enabled:
+                logger.debug("Running buy_commodities_assist")
+                set_focus_elite_window()
+                self.update_overlay()
+                try:
+                    self.buy_commodities_assist()
+                except EDAP_Interrupt:
+                    logger.debug("Stopping Buy Commodities Test")
+                    self.keys.release_all_keys()
+                except Exception as e:
+                    print("Trapped generic:" + str(e))
+                    logger.debug("Buy Commodities Test trapped generic:" + str(e))
+                    self.ap_ckb('log', f'Buy Commodities Test failed: {e}')
+                    traceback.print_exc()
+
+                self.buy_commodities_assist_enabled = False
+                self.ap_ckb('buy_commodities_stop')
+                self.update_overlay()
+
+            elif self.sell_commodities_assist_enabled:
+                logger.debug("Running sell_commodities_assist")
+                set_focus_elite_window()
+                self.update_overlay()
+                try:
+                    self.sell_commodities_assist()
+                except EDAP_Interrupt:
+                    logger.debug("Stopping Sell Commodities Test")
+                    self.keys.release_all_keys()
+                except Exception as e:
+                    print("Trapped generic:" + str(e))
+                    logger.debug("Sell Commodities Test trapped generic:" + str(e))
+                    self.ap_ckb('log', f'Sell Commodities Test failed: {e}')
+                    traceback.print_exc()
+
+                self.sell_commodities_assist_enabled = False
+                self.ap_ckb('sell_commodities_stop')
                 self.update_overlay()
 
             # Check once EDAPGUI loaded to prevent errors logging to the listbox before loaded

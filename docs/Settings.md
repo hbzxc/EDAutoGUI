@@ -71,9 +71,21 @@ These keys live in `configs/AP.json` (defaults are filled on load if missing):
 | `lost_coast_time` | 10.0 | Coast time after SC target lost before re-align |
 | `sun_dead_ahead_pct` | 5.0 | Sun brightness % that triggers pitch-up avoid |
 | `UndockWaitTimeout` | 120.0 | Seconds to wait for Status `FlagsDocked` clear after undock |
-| `AutolaunchClearTimeout` | 90.0 | Max seconds to wait for landing gear up (ADC clear of station) before boosting |
-| `AutolaunchMinDelay` | 8.0 | Minimum seconds after undock before boost, even if gear is already up |
-| `AutolaunchClearExtraDelay` | 3.0 | Extra settle time after gear-up before throttle/boost |
+| `AutolaunchClearTimeout` | 90.0 | Max seconds to wait for ADC clear (journal `in_space` / gear retract) before boosting |
+| `AutolaunchMinDelay` | 8.0 | Minimum seconds for the clear wait before boost |
+| `AutolaunchClearExtraDelay` | 3.0 | Extra settle time after clear before throttle/boost |
+| `TradeJumpRange` | 0 | Spansh trade hop LY; 0 = use Loadout `MaxJumpRange` |
+| `TradeLoopDefaultJumpRange` | 30.0 | Fallback hop LY if Loadout range unknown |
+| `TradeLoopMinProfitPerTon` | 1000 | Min Spansh profit/ton to list a loop |
+| `TradeLoopMaxArrivalLs` | 0 | Max sell-station distance-to-arrival (LS); 0 = no limit |
+| `TradeLoopResultLimit` | 15 | Max trade loops shown |
+| `TradeLoopCommodityQueries` | 10 | Local buyables to query on Spansh sell search |
+| `TradeLoopParallelQueries` | 6 | Concurrent Spansh sell searches |
+| `TradeLoopEnrichTradeRoute` | false | Also run slow Spansh `/trade/route` enrich |
+| `TradeLoopAllowPlanetary` | false | Include planetary markets in Spansh search |
+| `TradeLoopAllowAsteroidBase` | false | Include asteroid bases (often hidden in Nav filters) |
+
+See [TradeLoops.md](TradeLoops.md) for the Trade Loops tab.
 | `target_align_outer_lim` | 1.0 | Outer SC target align tolerance (deg) |
 | `target_align_inner_lim` | 0.5 | Inner SC target align tolerance (deg) |
 

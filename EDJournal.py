@@ -246,6 +246,8 @@ class EDJournal:
             'cur_station_type': "",
             'exp_station_type': StationType.Unknown,
             'cargo_capacity': None,
+            'max_jump_range': None,  # LY from Loadout MaxJumpRange
+            'unladen_mass': None,
             'ship_size': None,
             'has_fuel_scoop': None,
             'sc_exit_body_type': '',
@@ -442,6 +444,8 @@ class EDJournal:
                 self.ship['type'] = log['Ship'].lower()
                 self.ship['ship_size'] = get_ship_size(log['Ship'])
                 self.ship['cargo_capacity'] = log['CargoCapacity']
+                self.ship['max_jump_range'] = log.get('MaxJumpRange')
+                self.ship['unladen_mass'] = log.get('UnladenMass')
                 self.ship['has_fuel_scoop'] = check_fuel_scoop(log['Modules'])
                 self.ship['has_adv_dock_comp'] = check_adv_docking_computer(log['Modules'])
                 self.ship['has_std_dock_comp'] = check_std_docking_computer(log['Modules'])

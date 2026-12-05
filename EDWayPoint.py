@@ -216,7 +216,8 @@ class EDWayPoint:
         calc2 = 1.5 ** self.stats_log['Construction']
         sleep(max(calc1, calc2))
 
-    def execute_trade(self, ap, dest_key):
+    def execute_trade(self, ap, dest_key) -> bool:
+        """Run sell/buy at the current station. Returns False if the trade could not start."""
         # Get trade commodities from waypoint
         sell_commodities = self.waypoints[dest_key]['SellCommodities']
         buy_commodities = self.waypoints[dest_key]['BuyCommodities']
@@ -224,17 +225,17 @@ class EDWayPoint:
         global_buy_commodities = self.waypoints['GlobalShoppingList']['BuyCommodities']
 
         if len(sell_commodities) == 0 and len(buy_commodities) == 0 and len(global_buy_commodities) == 0:
-            return
+            return True
 
         # Does this place have commodities service?
         # From the journal, this works for stations (incl. outpost), colonisation ship and megaships
         if ap.jn.ship_state()['StationServices'] is not None:
             if 'commodities' not in ap.jn.ship_state()['StationServices']:
                 self.ap_ckb('log', f"No commodities market at docked location.")
-                return
+                return False
         else:
             self.ap_ckb('log', f"No station services at docked location.")
-            return
+            return False
 
         # Determine type of station we are at
         station_type = ap.jn.ship_state()['exp_station_type']
@@ -279,44 +280,31 @@ class EDWayPoint:
             self.stats_log['Station'] = self.stats_log['Station'] + 1
 
             market_time_old = ""
-            data = self.market_parser.get_market_data()
+            data = self.market_parser.force_reread()
             if data is not None:
-                market_time_old = self.market_parser.current_data['timestamp']
+                market_time_old = data.get('timestamp', '')
 
             # Go to the Station Commodities Market
-            self.ap.stn_svcs_in_ship.goto_commodities_market()
-
-            # # CONNECTED TO menu is different between stations and fleet carriers
-            # if fleet_carrier:
-            #     # Fleet Carrier COMMODITIES MARKET location top right, with:
-            #     # uni cart, redemption, trit depot, shipyard, crew lounge
-            #     ap.keys.send('UI_Right', repeat=2)
-            #     ap.keys.send('UI_Select')  # Select Commodities
-            #
-            # elif outpost:
-            #     # Outpost COMMODITIES MARKET location in middle column
-            #     ap.keys.send('UI_Right')
-            #     ap.keys.send('UI_Select')  # Select Commodities
-            #
-            # else:
-            #     # Orbital station COMMODITIES MARKET location bottom left
-            #     ap.keys.send('UI_Down')
-            #     ap.keys.send('UI_Select')  # Select Commodities
+            opened = self.ap.stn_svcs_in_ship.goto_commodities_market()
+            if not opened:
+                # Detailed reason already logged/ckb'd inside goto_commodities_market
+                logger.error('goto_commodities_market returned False')
+                return False
 
             self.ap_ckb('log+vce', "Downloading commodities data from market.")
 
-            # Wait for market to update
-            market_time_new = ""
-            data = self.market_parser.get_market_data()
-            if data is not None:
-                market_time_new = self.market_parser.current_data['timestamp']
-
-            while market_time_new == market_time_old:
-                market_time_new = ""
-                data = self.market_parser.get_market_data()
-                if data is not None:
-                    market_time_new = self.market_parser.current_data['timestamp']
-                sleep(1)  # wait for new menu to finish rendering
+            # Wait for ED to rewrite Market.json — must not hang forever if timestamp unchanged
+            cur_station = (ap.jn.ship_state().get('cur_station') or '').upper()
+            timeout = float(ap.config.get('MarketDownloadTimeout', 45.0))
+            ok = self.market_parser.wait_for_update(
+                old_timestamp=market_time_old,
+                timeout=timeout,
+                expected_station=cur_station,
+            )
+            if not ok:
+                self.ap_ckb('log', "Market.json did not update in time; aborting trade for this waypoint.")
+                logger.error('Market download wait failed')
+                return False
 
             cargo_capacity = ap.jn.ship_state()['cargo_capacity']
             logger.info(f"Execute trade: Ship's max cargo capacity: {cargo_capacity}")
@@ -465,6 +453,8 @@ class EDWayPoint:
             sleep(1.5)  # give time to popdown
             # Go to ship view
             ap.ship_control.goto_cockpit_view()
+
+        return True
 
     def waypoint_assist(self, keys, scr_reg):
         """ Processes the waypoints, performing jumps and sc assist if going to a station
@@ -677,7 +667,11 @@ class EDWayPoint:
             if docked_at_stn:  # and (next_wp_station != "" or sys_bookmark):
                 # Docked - let do trade
                 self.ap_ckb('log+vce', f"Execute trade at Station: {next_wp_station}")
-                self.execute_trade(self.ap, dest_key)
+                trade_ok = self.execute_trade(self.ap, dest_key)
+                if not trade_ok:
+                    self.ap_ckb('log+vce', "Trade failed; leaving waypoint incomplete and aborting route.")
+                    _abort = True
+                    break
 
             # Mark this waypoint as completed
             self.mark_waypoint_complete(dest_key)
