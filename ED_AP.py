@@ -424,7 +424,9 @@ class EDAutopilot:
             "NavPanelMaxScrollRows": 100,  # legacy
             "NavPanelMaxScrollPages": 12,  # Full-panel OCR pages while searching
             "NavPanelPageStep": 6,  # Discrete UI_Down taps between page OCRs (commodities-style)
-            "NavPanelScrollTopHold": 2.0,  # Timed Up hold to reach list top
+            "NavPanelScrollTopHold": 1.2,  # Timed Up hold to reach list top
+            "NavPanelKeyHold": 0.04,  # UI_Up/Down tap duration while seeking
+            "NavPanelDeltaSettle": 0.1,  # Pause after a row delta for HUD to update
             "NavPanelFineSelectSteps": 18,  # Row steps after name is visible
             "TradeLoopAllowPermit": True,
         }

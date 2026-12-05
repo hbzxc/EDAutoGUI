@@ -711,18 +711,26 @@ class EDNavigationPanel:
         self.hide_panel()
         return True
 
+    def _nav_key_hold(self) -> float:
+        hold = float(self.ap.config.get('NavPanelKeyHold', 0.04) or 0.04)
+        return max(0.02, min(hold, 0.12))
+
+    def _nav_delta_settle(self) -> float:
+        settle = float(self.ap.config.get('NavPanelDeltaSettle', 0.1) or 0.1)
+        return max(0.04, min(settle, 0.4))
+
     def scroll_to_top_of_list(self) -> bool:
         """Fast scroll to top: timed UI_Up hold (no per-frame OCR)."""
-        hold = float(self.ap.config.get('NavPanelScrollTopHold', 2.0) or 2.0)
-        hold = max(0.8, min(hold, 8.0))
+        hold = float(self.ap.config.get('NavPanelScrollTopHold', 1.2) or 1.2)
+        hold = max(0.6, min(hold, 8.0))
         self.keys.send('UI_Down')  # leave absolute top so Up does not wrap to bottom
-        sleep(0.1)
+        sleep(0.06)
         self.keys.send('UI_Up', state=1)
         try:
             sleep(hold)
         finally:
             self.keys.send('UI_Up', state=0)
-            sleep(0.15)
+            sleep(0.1)
         logger.info(f'Nav list: scrolled to top (held Up {hold:.1f}s)')
         return True
 
@@ -886,12 +894,13 @@ class EDNavigationPanel:
         return min(range(len(rows)), key=lambda i: abs(rows[i]['cy'] - highlight_cy))
 
     def _apply_nav_delta(self, delta: int) -> None:
+        hold = self._nav_key_hold()
         if delta > 0:
-            self.keys.send('UI_Down', hold=0.05, repeat=delta)
+            self.keys.send('UI_Down', hold=hold, repeat=delta)
         elif delta < 0:
-            self.keys.send('UI_Up', hold=0.05, repeat=-delta)
+            self.keys.send('UI_Up', hold=hold, repeat=-delta)
         if delta != 0:
-            sleep(0.18)
+            sleep(self._nav_delta_settle())
 
     @staticmethod
     def _highlight_is_at_bottom(
@@ -913,77 +922,79 @@ class EDNavigationPanel:
             return True
         return False
 
-    def _ocr_highlight_text(self, img_selected) -> list | None:
-        """OCR a black-on-orange selected row; boost contrast if plain OCR is empty."""
-        if img_selected is None:
-            return None
-        text = self.ocr.image_simple_ocr(img_selected)
-        if text:
-            return text
-        try:
-            boosted = self.ocr._boost_highlight_for_ocr(img_selected)
-            text = self.ocr.image_simple_ocr(boosted)
-            if text:
-                logger.info(f'Nav highlight OCR used boost: {text}')
-            return text
-        except Exception:
-            return None
-
-    def _snapshot_nav_seek(self, dst_name: str, item: Quad) -> dict | None:
-        """One capture: rows, highlight index/text, target index, bottom/overshoot flags."""
-        loc_panel = self.capture_location_panel()
-        if loc_panel is None:
-            return None
-        img_h = loc_panel.shape[0]
+    def _detect_highlight(self, loc_panel, item: Quad):
+        """Contour-only highlight detect (no OCR). Returns (crop, quad, cy)."""
         img_selected, quad = self.ocr.get_highlighted_item_in_image(
             loc_panel, item, prefer_top=False
         )
         highlight_cy = None
-        if quad is not None:
-            highlight_cy = ((quad.top + quad.bottom) / 2.0) * img_h
-        highlight_text = self._ocr_highlight_text(img_selected)
+        if quad is not None and loc_panel is not None:
+            highlight_cy = ((quad.top + quad.bottom) / 2.0) * loc_panel.shape[0]
+        return img_selected, quad, highlight_cy
 
-        matched = False
-        match_sim = 0.0
+    def _row_tol(self, img_h: int) -> float:
+        return max(14.0, img_h * 0.035)
+
+    def _geo_match_target(
+        self,
+        rows: list[dict],
+        target_i: int,
+        highlight_i: int | None,
+        highlight_cy: float | None,
+        img_h: int,
+    ) -> tuple[bool, int | None]:
+        """True if highlight contour aligns with the known target row."""
+        if target_i < 0 or not rows or target_i >= len(rows):
+            return False, highlight_i
+        tgt_cy = rows[target_i]['cy']
+        tol = self._row_tol(img_h)
+        if highlight_i is not None and highlight_i == target_i:
+            return True, highlight_i
+        if highlight_cy is not None and abs(highlight_cy - tgt_cy) <= tol:
+            return True, target_i if highlight_i is None else highlight_i
+        return False, highlight_i
+
+    def _snapshot_nav_seek(
+        self,
+        dst_name: str,
+        item: Quad,
+        rows: list[dict] | None = None,
+        loc_panel=None,
+    ) -> dict | None:
+        """One capture: rows + highlight geometry. Skips highlight-row OCR (slow/unreliable)."""
+        if loc_panel is None:
+            loc_panel = self.capture_location_panel()
+        if loc_panel is None:
+            return None
+        img_h = loc_panel.shape[0]
+        img_selected, quad, highlight_cy = self._detect_highlight(loc_panel, item)
+
+        if rows is None:
+            rows = self._ocr_nav_rows(loc_panel)
+        target_i, target_sim = self._find_row_index(rows, dst_name) if rows else (-1, 0.0)
+        highlight_i = self._resolve_highlight_index(rows, highlight_cy, None)
+
+        matched, highlight_i = self._geo_match_target(
+            rows, target_i, highlight_i, highlight_cy, img_h
+        )
+        match_sim = 0.9 if matched else 0.0
         ocr_clean = ''
-        if highlight_text:
-            matched, match_sim, ocr_clean = self._nav_row_matches(dst_name, highlight_text)
+        if matched and target_i >= 0:
+            ocr_clean = rows[target_i]['text']
             if quad is not None:
                 self._overlay_selected_in_location(
-                    'nav_panel_item', quad, f'{ocr_clean} {match_sim:.2f}'
+                    'nav_panel_item', quad, f'{ocr_clean} geo'
                 )
-            self._show_cv_image(
-                'nav_selected', img_selected, [f'{ocr_clean} {match_sim:.2f}', f'want: {dst_name}']
-            )
-
-        rows = self._ocr_nav_rows(loc_panel)
-        target_i, target_sim = self._find_row_index(rows, dst_name) if rows else (-1, 0.0)
-        highlight_i = self._resolve_highlight_index(rows, highlight_cy, highlight_text)
-
-        # Geometry verify: highlight band centered on the target row (text OCR may be empty)
-        geo_matched = False
-        if target_i >= 0 and rows:
-            tgt_cy = rows[target_i]['cy']
-            row_tol = max(14.0, img_h * 0.035)
-            if highlight_i is not None and highlight_i == target_i:
-                geo_matched = True
-            elif highlight_cy is not None and abs(highlight_cy - tgt_cy) <= row_tol:
-                geo_matched = True
-                if highlight_i is None:
-                    highlight_i = target_i
-
-        if geo_matched and not matched:
-            matched = True
-            match_sim = max(match_sim, 0.9)
-            if not ocr_clean:
-                ocr_clean = rows[target_i]['text'] if target_i >= 0 else '(geo)'
+            if img_selected is not None:
+                self._show_cv_image(
+                    'nav_selected', img_selected, [f'{ocr_clean} geo', f'want: {dst_name}']
+                )
             logger.info(
                 f"Nav match via geometry: highlight_i={highlight_i} "
                 f"target_i={target_i} cy={highlight_cy}"
             )
 
         at_bottom = self._highlight_is_at_bottom(highlight_i, len(rows), highlight_cy, img_h)
-        # Overshoot: went Down too far → highlight stuck at bottom, target higher in list
         overshot = (
             (not matched)
             and at_bottom
@@ -1006,8 +1017,47 @@ class EDNavigationPanel:
             'img_h': img_h,
         }
 
+    def _verify_highlight_fast(
+        self,
+        dst_name: str,
+        item: Quad,
+        target_cy: float | None,
+        list_may_have_scrolled: bool,
+        rows: list[dict] | None = None,
+    ) -> bool:
+        """Cheap post-move check: contour vs cached target Y; full OCR only if needed."""
+        loc_panel = self.capture_location_panel()
+        if loc_panel is None:
+            return False
+        img_h = loc_panel.shape[0]
+        _crop, _quad, highlight_cy = self._detect_highlight(loc_panel, item)
+        tol = self._row_tol(img_h)
+
+        if (
+            not list_may_have_scrolled
+            and target_cy is not None
+            and highlight_cy is not None
+            and abs(highlight_cy - target_cy) <= tol
+        ):
+            logger.info(
+                f"Nav fast-verify OK (geo): want={dst_name!r} "
+                f"cy={highlight_cy:.0f}~{target_cy:.0f}"
+            )
+            return True
+
+        # List may have scrolled, or cy miss — one list OCR
+        snap = self._snapshot_nav_seek(dst_name, item, rows=None, loc_panel=loc_panel)
+        if snap is None:
+            return False
+        logger.info(
+            f"Nav verify: want={dst_name!r} got={snap['ocr_clean']!r} "
+            f"matched={snap['matched']} highlight_i={snap['highlight_i']} "
+            f"target_i={snap['target_i']}"
+        )
+        return bool(snap['matched'])
+
     def _verify_highlighted_destination(self, dst_name: str) -> bool:
-        """Confirm highlight is on destination (text OCR and/or row geometry)."""
+        """Confirm highlight is on destination via list OCR + geometry."""
         item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
         snap = self._snapshot_nav_seek(dst_name, item)
         if snap is None:
@@ -1019,7 +1069,13 @@ class EDNavigationPanel:
         )
         return bool(snap['matched'])
 
-    def _seek_visible_by_index(self, dst_name: str, item: Quad) -> bool:
+    def _seek_visible_by_index(
+        self,
+        dst_name: str,
+        item: Quad,
+        rows: list[dict] | None = None,
+        loc_panel=None,
+    ) -> bool:
         """Target is on-screen: move by index delta; detect Down-overshoot and correct Up.
 
         Overshoot signature (from gameplay): after going Down too far, the highlight sits
@@ -1027,9 +1083,15 @@ class EDNavigationPanel:
         higher in the list → direction was wrong → go Up by (highlight_i - target_i).
         """
         last_dir: str | None = None  # 'down' | 'up'
+        cached_rows = rows
+        cached_panel = loc_panel
 
         for attempt in range(6):
-            snap = self._snapshot_nav_seek(dst_name, item)
+            snap = self._snapshot_nav_seek(
+                dst_name, item, rows=cached_rows, loc_panel=cached_panel
+            )
+            cached_rows = None  # only reuse page OCR on the first pass
+            cached_panel = None
             if snap is None:
                 return False
 
@@ -1045,11 +1107,23 @@ class EDNavigationPanel:
 
             ti = snap['target_i']
             hi = snap['highlight_i']
+            target_cy = rows[ti]['cy'] if ti >= 0 else None
             logger.info(
                 f"Nav seek attempt {attempt + 1}: highlight_i={hi} target_i={ti} "
                 f"at_bottom={snap['at_bottom']} overshot={snap['overshot']} "
                 f"last_dir={last_dir} got={snap['ocr_clean']!r}"
             )
+
+            def _after_move(delta: int, direction: str) -> bool:
+                # Mid-list moves keep row Y stable; edge moves scroll the list
+                may_scroll = (
+                    (direction == 'down' and snap['at_bottom'])
+                    or (direction == 'up' and hi is not None and hi <= 1)
+                    or abs(delta) >= max(3, len(rows) - 1)
+                )
+                return self._verify_highlight_fast(
+                    dst_name, item, target_cy, may_scroll, rows=rows
+                )
 
             # --- Overshoot correction: highlight at bottom + target above → Up ---
             if snap['overshot'] or (
@@ -1067,7 +1141,7 @@ class EDNavigationPanel:
                 )
                 self._apply_nav_delta(corr)
                 last_dir = 'up'
-                if self._verify_highlighted_destination(dst_name):
+                if _after_move(corr, 'up'):
                     return True
                 continue
 
@@ -1077,14 +1151,13 @@ class EDNavigationPanel:
                 if ti >= 0 and hi is not None and ti < hi:
                     ups = hi - ti
                 elif ti < 0:
-                    # Target scrolled off above — climb back toward it
                     ups = max(3, len(rows) // 2)
                 logger.info(
                     f"Nav overshoot (bottom highlight after Down): Up x{ups}"
                 )
                 self._apply_nav_delta(-ups)
                 last_dir = 'up'
-                if self._verify_highlighted_destination(dst_name):
+                if _after_move(-ups, 'up'):
                     return True
                 continue
 
@@ -1095,30 +1168,32 @@ class EDNavigationPanel:
                 return False
 
             if hi is None:
-                # Unknown highlight: if we were going Down, prefer Up (overshoot likely)
                 prefer = ('up', 'down') if last_dir == 'down' else ('down', 'up')
                 logger.info(f"Nav seek: highlight index unknown — fine step {prefer}")
+                hold = self._nav_key_hold()
+                settle = max(0.05, self._nav_delta_settle() * 0.7)
                 for direction in prefer:
                     for _ in range(min(12, len(rows) + 2)):
-                        if self._verify_highlighted_destination(dst_name):
+                        if self._verify_highlight_fast(
+                            dst_name, item, target_cy, True, rows=None
+                        ):
                             return True
                         key = 'UI_Down' if direction == 'down' else 'UI_Up'
-                        self.keys.send(key, hold=0.05)
-                        sleep(0.08)
+                        self.keys.send(key, hold=hold)
+                        sleep(settle)
                         last_dir = direction
                 return False
 
             delta = ti - hi
             if delta == 0:
-                for nudge in (-1, 1, -2, 2):  # try Up first after possible overshoot
+                for nudge in (-1, 1, -2, 2):
                     self._apply_nav_delta(nudge)
                     last_dir = 'down' if nudge > 0 else 'up'
-                    if self._verify_highlighted_destination(dst_name):
+                    if _after_move(nudge, last_dir):
                         return True
                     self._apply_nav_delta(-nudge)
                 return False
 
-            # Never continue Down while already sitting on the bottom row
             if delta > 0 and snap['at_bottom']:
                 logger.info(
                     "Nav seek: refused Down while highlight already at bottom — "
@@ -1133,7 +1208,7 @@ class EDNavigationPanel:
             )
             self._apply_nav_delta(delta)
             last_dir = 'down' if delta > 0 else 'up'
-            if self._verify_highlighted_destination(dst_name):
+            if _after_move(delta, last_dir):
                 return True
         return False
 
@@ -1141,7 +1216,7 @@ class EDNavigationPanel:
         """Find destination like commodities: OCR the list, compute index, tap Down/Up N times.
 
         1) OCR the whole visible list (with Y order)
-        2) Locate target row vs currently highlighted row (by highlight OCR text + Y)
+        2) Locate target row vs currently highlighted row (by highlight Y)
         3) Apply delta with UI_Down/UI_Up; if overshoot, re-OCR and go the other way
         4) If target not on this page, advance by almost one page and repeat
         """
@@ -1155,13 +1230,19 @@ class EDNavigationPanel:
         item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
         first_sig = None
         wrap_hits = 0
+        hold = self._nav_key_hold()
+        settle = self._nav_delta_settle()
+
+        # After scroll-to-top the highlight is on the first row. Full-page advances
+        # pin it to the bottom, so later steps only need len(rows) Downs.
+        highlight_at_bottom = False
 
         logger.info(f"Nav list: index-seek for '{dst_name}' (up to {max_pages} pages)")
         for page in range(max_pages):
             loc_panel = self.capture_location_panel()
             if loc_panel is None:
-                self.keys.send('UI_Down', hold=0.05, repeat=6)
-                sleep(0.15)
+                self.keys.send('UI_Down', hold=hold, repeat=6)
+                sleep(settle)
                 continue
 
             rows = self._ocr_nav_rows(loc_panel)
@@ -1174,8 +1255,8 @@ class EDNavigationPanel:
             logger.info(f"Nav page {page + 1}: rows={row_names}")
 
             if not rows:
-                self.keys.send('UI_Down', hold=0.05, repeat=6)
-                sleep(0.15)
+                self.keys.send('UI_Down', hold=hold, repeat=6)
+                sleep(settle)
                 continue
 
             target_i, target_sim = self._find_row_index(rows, dst_name)
@@ -1184,7 +1265,10 @@ class EDNavigationPanel:
             )
 
             if target_i >= 0:
-                if self._seek_visible_by_index(dst_name, item):
+                # Reuse this page's OCR + capture so seek does not OCR the list again
+                if self._seek_visible_by_index(
+                    dst_name, item, rows=rows, loc_panel=loc_panel
+                ):
                     logger.info(f"Found '{dst_name}' via index seek (page {page + 1}).")
                     return True
                 logger.warning(
@@ -1192,8 +1276,14 @@ class EDNavigationPanel:
                 )
                 return False
 
-            # Target not on this page — advance by almost a full page (leave overlap)
-            page_step = max(3, len(rows) - 2)
+            # All visible rows already checked — scroll in a full page of new ones.
+            # From top: (n-1) Downs to pin highlight at bottom, then n more to replace
+            # every checked row. From bottom (after a prior advance): just n Downs.
+            n = len(rows)
+            if highlight_at_bottom:
+                page_step = max(3, n)
+            else:
+                page_step = max(3, (n - 1) + n)  # 2n - 1
             sig = '|'.join(row_names[:6])
             if page == 0:
                 first_sig = sig
@@ -1205,9 +1295,13 @@ class EDNavigationPanel:
             else:
                 wrap_hits = 0
 
-            logger.info(f"Nav page {page + 1}: '{dst_name}' not visible — Down x{page_step}")
-            self.keys.send('UI_Down', hold=0.05, repeat=page_step)
-            sleep(0.2)
+            logger.info(
+                f"Nav page {page + 1}: '{dst_name}' not visible — "
+                f"Down x{page_step} (full page, at_bottom={highlight_at_bottom})"
+            )
+            self.keys.send('UI_Down', hold=hold, repeat=page_step)
+            sleep(max(settle, 0.12))
+            highlight_at_bottom = True
 
         logger.info(f"Nav list: scanned {max_pages} pages; did not find '{dst_name}'")
         return False
