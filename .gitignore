@@ -1,0 +1,79 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# ---- Virtual environments ----
+venv/
+.venv/
+env/
+.env/
+
+# ---- Local / editor ----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+.cursor/
+
+# ---- Build / packaging ----
+build/
+dist/
+*.spec
+*.exe
+*.msi
+*.dll
+
+# ---- Logs ----
+autopilot.log
+autopilot*.log
+*.log
+
+# ---- User / machine-local configs (keep examples in repo if added) ----
+configs/AP.json
+configs/construction.json
+configs/ocr_calibration.json
+configs/ship_configs.json
+
+# ---- Runtime / debug captures ----
+debug-output/
+ocr_output/
+test/nav-panel/out/
+test/match/
+runs/
+elw.txt
+
+# ---- Local working folders ----
+/hold
+/notes
+/tst
+
+# ---- Templates / screen backups ----
+/templates/images
+/templates/bck
+/screen/old-screen_cap.png
+
+# ---- Waypoint runtime state ----
+waypoints/completed.json
+
+# ---- YOLO / ML local artifacts ----
+Yolo26/runs/
+*.pt.bak
+*.onnx.tmp
+
+# ---- EDMesg local ----
+EDMesg/__pycache__/
