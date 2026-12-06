@@ -1,5 +1,6 @@
 {
     "PRESS_TO_DISENGAGE_MSG": "Нажмите чтобы остановить",
+    "AUTO_LAUNCH_IN_PROGRESS_MSG": "AUTO LAUNCH IN PROGRESS",
 
     "INT_PNL_TAB_MODULES": "Модули",
     "INT_PNL_TAB_FIRE_GROUPS": "Огневые группы",
@@ -15,5 +16,10 @@
     "NAV_PNL_REQUEST_DOCKING": "Запросить стыковку",
 
     "STN_SVCS_CONNECTED_TO": "Пристыкован к",
-    "COMMODITIES_MARKET": "?"
+    "STN_SVCS_CONTACTS": "CONTACTS",
+    "COMMODITIES_MARKET": "?",
+
+    "POWER_CONTACT": "POWER CONTACT",
+    "POWER_CONTACT_COLLECT": "COLLECT",
+    "POWER_CONTACT_DELIVER": "DELIVER"
 }

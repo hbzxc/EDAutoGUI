@@ -32,6 +32,10 @@ class SpanshClient:
         url = path if path.startswith('http') else f'{SPANSH_BASE}{path}'
         return self.session.post(url, data=data, timeout=self.timeout)
 
+    def _post_json(self, path: str, payload: dict[str, Any]) -> requests.Response:
+        url = path if path.startswith('http') else f'{SPANSH_BASE}{path}'
+        return self.session.post(url, json=payload, timeout=self.timeout)
+
     def poll_job(self, job_id: str, max_wait: float = 90.0, interval: float = 1.0) -> dict[str, Any]:
         """Poll /api/results/{job} until complete or timeout."""
         deadline = time.time() + max_wait
@@ -174,3 +178,55 @@ class SpanshClient:
         if isinstance(jumps, dict):
             return [jumps]
         return list(jumps)
+
+    def systems_search(
+        self,
+        *,
+        filters: dict[str, Any],
+        reference_system: str | None = None,
+        reference_coords: dict[str, float] | None = None,
+        size: int = 25,
+        page: int = 0,
+        sort: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/systems/search — Powerplay-aware system discovery."""
+        payload: dict[str, Any] = {
+            'filters': filters or {},
+            'size': max(1, min(int(size), 100)),
+            'page': max(0, int(page)),
+            'sort': sort or [{'distance': {'direction': 'asc'}}],
+        }
+        if reference_system:
+            payload['reference_system'] = reference_system
+        if reference_coords:
+            payload['reference_coords'] = reference_coords
+        resp = self._post_json('/systems/search', payload)
+        if resp.status_code != 200:
+            raise SpanshError(f'Systems search failed: HTTP {resp.status_code} {resp.text[:200]}')
+        return resp.json() or {}
+
+    def stations_search(
+        self,
+        *,
+        filters: dict[str, Any],
+        reference_system: str | None = None,
+        reference_coords: dict[str, float] | None = None,
+        size: int = 25,
+        page: int = 0,
+        sort: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/stations/search — dockable Power Contact stations."""
+        payload: dict[str, Any] = {
+            'filters': filters or {},
+            'size': max(1, min(int(size), 100)),
+            'page': max(0, int(page)),
+            'sort': sort or [{'distance': {'direction': 'asc'}}],
+        }
+        if reference_system:
+            payload['reference_system'] = reference_system
+        if reference_coords:
+            payload['reference_coords'] = reference_coords
+        resp = self._post_json('/stations/search', payload)
+        if resp.status_code != 200:
+            raise SpanshError(f'Stations search failed: HTTP {resp.status_code} {resp.text[:200]}')
+        return resp.json() or {}

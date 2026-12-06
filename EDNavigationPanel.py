@@ -11,7 +11,7 @@ from time import sleep
 import cv2
 import numpy as np
 
-from EDAP_data import GuiFocusExternalPanel
+from EDAP_data import GuiFocusExternalPanel, Flags2SupercruiseAssistActive
 from EDlogger import logger
 from Screen_Regions import Quad, Point, load_calibrated_regions
 from StatusParser import StatusParser
@@ -150,6 +150,8 @@ class EDNavigationPanel:
         self._transform = None  # Warp transform to deskew the Nav panel
         self._rev_transform = None  # Reverse warp transform to skew to match the Nav panel
         self.debug_dump_folder = './debug-output/docking'
+        # Destination we last armed via Nav SCA select (Status SCA flag may lag until align+throttle)
+        self._sca_armed_dest = ''
 
         # Load custom regions from file
         load_calibrated_regions('EDNavigationPanel', self.reg)
@@ -341,32 +343,33 @@ class EDNavigationPanel:
         """ Shows the Nav Panel. Opens the Nav Panel if not already open.
         Returns True if successful, else False.
         """
-        # Is nav panel active?
-        active, active_tab_name = self.is_panel_active()
+        # Identify only — never CycleNextPanel here (that walks tabs off start)
+        active, active_tab_name = self.is_panel_active(allow_cycle=False)
         if active:
             # Store image
             image = self.screen.get_screen_full()
             self._maybe_imwrite(f'test/nav-panel/nav_panel_full.png', image)
             return active, active_tab_name
-        else:
-            print("Open Nav Panel")
+
+        # Open and give Status.json / OCR time to catch up; retry a few times
+        for attempt in range(1, 4):
+            print(f"Open Nav Panel (attempt {attempt}/3)")
             self.ap.ship_control.goto_cockpit_view()
             self.keys.send("HeadLookReset")
 
             self.keys.send('UIFocus', state=1)
             self.keys.send('UI_Left')
             self.keys.send('UIFocus', state=0)
-            sleep(0.5)
+            sleep(1.0 if attempt == 1 else 1.4)
 
-            # Check if it opened
-            active, active_tab_name = self.is_panel_active()
+            active, active_tab_name = self.is_panel_active(allow_cycle=False, tries=16)
             if active:
-                # Store image
                 image = self.screen.get_screen_full()
                 self._maybe_imwrite(f'test/nav-panel/nav_panel_full.png', image)
                 return active, active_tab_name
-            else:
-                return False, ""
+            logger.warning(f'Nav Panel not focused after open attempt {attempt}/3')
+
+        return False, ""
 
     def hide_panel(self):
         """ Hides the Nav Panel if open.
@@ -425,25 +428,27 @@ class EDNavigationPanel:
             return best_name, best_sim
         return '', best_sim
 
-    def is_panel_active(self, allow_cycle: bool = True, tries: int = 10) -> (bool, str):
+    def is_panel_active(self, allow_cycle: bool = False, tries: int = 16) -> (bool, str):
         """ Determine if the Nav Panel is open and if so, which tab is active.
             Returns True if active, False if not and also the string of the tab name.
-        @param allow_cycle: If True, CycleNextPanel on unrecognized tabs (initial open).
-            Set False when verifying after an intentional tab switch so we don't leave CONTACTS.
-        @param tries: Attempts before giving up.
+        @param allow_cycle: Unused (kept for callers). Never cycles tabs while identifying —
+            CycleNextPanel walks NAVIGATION/TRANSACTIONS/CONTACTS/TARGET.
+        @param tries: OCR attempts before giving up on the tab label (panel may still be open).
         """
-        # Check if nav panel is open
+        _ = allow_cycle
+        # Check if nav panel is open (Status.json can lag after UIFocus)
         if not self.status_parser.wait_for_gui_focus(GuiFocusExternalPanel, 3):
             logger.debug("is_nav_panel_active: right panel not focused")
             return False, ""
 
-        # Try this 'n' times before giving up
+        # Try this 'n' times before giving up on tab OCR
         tab_text = ""
         for i in range(tries):
             # Is open, so proceed
             tab_bar = self.capture_tab_bar()
             if tab_bar is None:
-                return False, ""
+                sleep(0.45)
+                continue
 
             item = Quad.from_rect(self.sub_reg['nav_pnl_tab']['rect'])
             img_selected, _, ocr_textlist, quad = self.ocr.get_highlighted_item_data(tab_bar, item, 'nav panel')
@@ -474,53 +479,73 @@ class EDNavigationPanel:
                 else:
                     logger.warning(f'Unrecognized highlighted tab OCR: {ocr_textlist} (best sim={sim:.2f})')
             else:
-                # Common with low Interface Brightness or clipped tab_bar crop
-                logger.warning(
-                    'No highlighted tab found in tab bar '
-                    '(raise Interface Brightness; check CV View / nav_tab_bar).'
-                )
+                # Low Interface Brightness → no contour; very high → bloom can also confuse OCR
+                if i == 0 or (i + 1) % 4 == 0:
+                    logger.warning(
+                        'No highlighted tab found in tab bar '
+                        '(Interface Brightness mid-range; check CV View / nav_tab_bar).'
+                    )
                 self._show_cv_image('nav_tab_bar', tab_bar, ['No highlighted tab contour found'])
 
-            if not allow_cycle:
-                sleep(0.35)
-                continue
+            sleep(0.55)
 
-            # Wait and retry
-            sleep(1)
-
-            # In case we are on a picture tab, cycle to the next tab
-            self.keys.send('CycleNextPanel')
-
-        # Return Tab text or nothing
-        if tab_text != "":
+        # Panel can be open even when tab-label OCR fails — do not treat that as closed
+        # (returning False here makes show_panel() toggle the panel shut with another UI_Left).
+        if self.status_parser.get_gui_focus() == GuiFocusExternalPanel:
             return True, tab_text
-        else:
-            return False, ""
+        return False, ""
 
     def show_navigation_tab(self) -> bool | None:
         """ Shows the NAVIGATION tab of the Nav Panel. Opens the Nav Panel if not already open.
-        Returns True if successful, else False.
+
+        Tab order: NAVIGATION → TRANSACTIONS → CONTACTS → TARGET → (wrap).
+        Uses OCR of the start tab when possible; on OCR miss, cycles at most one full loop.
         """
-        # Show nav panel
         active, active_tab_name = self.show_panel()
         if active is None:
             return None
         if not active:
             print("Nav Panel could not be opened")
             return False
-        elif active_tab_name == self.navigation_tab_text:
-            # Do nothing
+
+        if active_tab_name == self.navigation_tab_text:
             return True
-        elif active_tab_name == self.transactions_tab_text:
-            self.keys.send('CycleNextPanel', repeat=3)
-            return True
+
+        tab_repeat_delay = 0.5
+        # Known start tab → exact steps to Navigation
+        if active_tab_name == self.transactions_tab_text:
+            self.keys.send('CycleNextPanel', repeat=3, repeat_delay=tab_repeat_delay)
         elif active_tab_name == self.contacts_tab_text:
-            self.keys.send('CycleNextPanel', repeat=2)
-            return True
+            self.keys.send('CycleNextPanel', repeat=2, repeat_delay=tab_repeat_delay)
         elif active_tab_name == self.target_tab_text:
-            self.keys.send('CycleNextPanel', repeat=1)
+            self.keys.send('CycleNextPanel')
+            sleep(tab_repeat_delay)
+        else:
+            # OCR miss: walk tabs and re-read until Navigation (up to two full wraps)
+            logger.info(
+                f'Nav tab OCR empty/unrecognized ({active_tab_name!r}) — '
+                'cycling until Navigation'
+            )
+            for i in range(8):
+                self.keys.send('CycleNextPanel')
+                sleep(tab_repeat_delay)
+                _ok, name = self.is_panel_active(allow_cycle=False, tries=8)
+                if name == self.navigation_tab_text:
+                    return True
+                logger.info(f'After CycleNextPanel #{i + 1}: tab OCR={name!r}')
+            logger.warning('Could not confirm Navigation tab after two full cycles')
+            return False
+
+        sleep(0.45)
+        _ok, name = self.is_panel_active(allow_cycle=False, tries=12)
+        if name == self.navigation_tab_text:
             return True
-        return False
+        logger.warning(
+            f'Expected Navigation after tab cycle from {active_tab_name!r}, '
+            f'got OCR={name!r}'
+        )
+        # Exact step counts from a known tab — empty OCR often still means we landed correctly
+        return name == ''
 
     def show_contacts_tab(self) -> bool | None:
         """ Shows the CONTACTS tab of the Nav Panel. Opens the Nav Panel if not already open.
@@ -564,32 +589,171 @@ class EDNavigationPanel:
         )
         return True
 
+    def _stop_for_nav_list(self):
+        """Zero throttle so the distance-sorted Nav list stops reshuffling during OCR search.
+
+        Only used when picking an in-system station for supercruise — not for general nav locks.
+        """
+        try:
+            self.ap.set_throttle_0()
+            sleep(0.4)
+        except Exception as e:
+            logger.debug(f'_stop_for_nav_list: {e}')
+
+    def clear_sca_armed(self):
+        """Forget last Nav SCA arm (e.g. after interdiction so we re-select)."""
+        self._sca_armed_dest = ''
+
+    def _status_destination_matches(self, dst_name: str) -> bool:
+        status = self.status_parser.get_cleaned_data()
+        cur = (status.get('Destination_Name') or '').strip().upper()
+        want = (dst_name or '').strip().upper()
+        return bool(cur and want and cur == want)
+
+    @staticmethod
+    def _strip_nav_lock_markers(text: str) -> str:
+        """Remove locked-destination '< NAME >' markers for name compares."""
+        t = (text or '').strip()
+        t = re.sub(r'^[<\[]\s*', '', t)
+        t = re.sub(r'\s*[>\]]\s*$', '', t)
+        return t.strip()
+
+    def _text_is_locked_destination(self, ocr_text: str, dst_name: str) -> bool:
+        """True when OCR shows '< destination >' (locked) for dst_name.
+
+        Locked nav rows render as: < NAME > plus a location marker on the right.
+        Selecting that row again opens Unlock Destination and can clear the lock.
+        """
+        raw = (ocr_text or '').strip()
+        if not raw or '<' not in raw or '>' not in raw:
+            return False
+        m = re.search(r'<\s*(.+?)\s*>', raw)
+        if not m:
+            return False
+        inner = m.group(1).strip()
+        matched, _sim, _ = self._nav_row_matches(dst_name, [inner])
+        return matched
+
+    def _highlighted_destination_locked(self, dst_name: str) -> bool:
+        """OCR the current highlight; True if it is the locked '< NAME >' form of dst."""
+        loc_panel = self.capture_location_panel()
+        if loc_panel is None:
+            return False
+        item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
+        _img, _q, ocr_textlist, _quad = self.ocr.get_highlighted_item_data(
+            loc_panel, item, 'nav locked check'
+        )
+        blob = self._nav_text_blob(ocr_textlist)
+        if self._text_is_locked_destination(blob, dst_name):
+            logger.info(f"Nav lock marker: OCR={blob!r} matches locked '{dst_name}'")
+            return True
+        # Fallback: full-list row that matched dst and carries < >
+        rows = self._ocr_nav_rows(loc_panel)
+        for row in rows:
+            if self._text_is_locked_destination(row.get('text') or '', dst_name):
+                logger.info(
+                    f"Nav lock marker (list): OCR={row.get('text')!r} matches locked '{dst_name}'"
+                )
+                return True
+        return False
+
     def lock_destination(self, dst_name) -> bool:
         """ Checks if destination is already locked and if not, Opens Nav Panel, Navigation Tab,
         scrolls locations and if the requested location is found, lock onto destination. Close Nav Panel.
         Returns True if the destination is already locked, or if it is successfully locked.
         """
         # Checks if the desired destination is already locked
-        status = self.status_parser.get_cleaned_data()
-        if status['Destination_Name']:
-            cur_dest = status['Destination_Name']
-            # print(f"wanted dest: {dst_name}. Current dest: {cur_dest}")
-            if cur_dest.upper() == dst_name.upper():
-                return True
+        if self._status_destination_matches(dst_name):
+            return True
 
         res = self.show_navigation_tab()
         if not res:
             print("Nav Panel could not be opened")
             return False
 
-        found = self.find_destination_in_list(dst_name)
-        if found:
+        try:
+            found = self.find_destination_in_list(dst_name)
+            if not found:
+                return False
+            # Already locked rows show "< NAME >" — UI_Select×2 would Unlock
+            if self._highlighted_destination_locked(dst_name):
+                logger.info(f"Destination '{dst_name}' already locked (< >) — skip lock select")
+                return True
             self.keys.send("UI_Select", repeat=2)  # Select it and lock target
-        else:
+            return True
+        finally:
+            self.hide_panel()
+
+    def engage_supercruise_assist(self, dst_name, stop_for_list: bool = False) -> bool:
+        """Open Nav Panel, find destination, select built-in Supercruise Assist (one right of Lock Destination).
+
+        UI path: UI_Select (row / Lock Destination focused) → UI_Right → UI_Select (Supercruise Assist).
+        Returns True if SCA is already active for this destination, or selection succeeded.
+
+        @param stop_for_list: If True, zero throttle first (in-system station SC pick).
+        """
+        want = (dst_name or '').strip().upper()
+        status = self.status_parser.get_cleaned_data()
+        cur_dest = (status.get('Destination_Name') or '').strip().upper()
+
+        # SCA "active" flag only latches after align+throttle — do not re-open Nav
+        # just because the flag is still false after a successful first select.
+        if want and self._sca_armed_dest == want:
+            logger.info(f"SCA already armed for '{dst_name}' — skip Nav re-entry")
+            return True
+        if cur_dest == want and self.status_parser.get_flag2(Flags2SupercruiseAssistActive):
+            self._sca_armed_dest = want
+            return True
+
+        if stop_for_list:
+            self._stop_for_nav_list()
+
+        res = self.show_navigation_tab()
+        if not res:
+            print("Nav Panel could not be opened")
             return False
 
-        self.hide_panel()
-        return found
+        try:
+            found = self.find_destination_in_list(dst_name)
+            if not found:
+                return False
+
+            already_locked = (
+                self._status_destination_matches(dst_name)
+                or self._highlighted_destination_locked(dst_name)
+            )
+            if already_locked and self._sca_armed_dest == want:
+                logger.info(
+                    f"'{dst_name}' locked (< >) and SCA armed — leave Nav without re-select"
+                )
+                return True
+
+            # Ensure focus is on the list row (not the tab strip) before opening the action bar.
+            # UI_Right on the tab strip switches tabs; on the action bar it picks SCA.
+            self.keys.send('UI_Down')
+            sleep(0.08)
+            self.keys.send('UI_Up')
+            sleep(0.12)
+            # Unlocked: Lock Destination is default; Locked: Unlock is default — SCA is one Right
+            self.keys.send('UI_Select')
+            sleep(0.35)
+            self.keys.send('UI_Right')
+            sleep(0.25)
+            self.keys.send('UI_Select')
+            sleep(0.2)
+            self._sca_armed_dest = want
+            logger.info(f"SCA selected for '{dst_name}' (was_locked={already_locked})")
+            return True
+        finally:
+            self.hide_panel()
+
+    def target_station(self, dst_name, use_supercruise_assist: bool = False) -> bool:
+        """Target an in-system station via Nav Panel for supercruise (stop ship, then SCA or lock)."""
+        # Distance-sorted list reshuffles while moving — stop only for this station-SC path
+        self._stop_for_nav_list()
+        if use_supercruise_assist:
+            return self.engage_supercruise_assist(dst_name, stop_for_list=False)
+        return self.lock_destination(dst_name)
 
     def request_docking(self) -> bool:
         """ Request docking via Contacts tab with OCR verification of REQUEST DOCKING.
@@ -605,8 +769,8 @@ class EDNavigationPanel:
             return False
 
         # On the CONTACT TAB, go to top selection, then right to "REQUEST DOCKING"
-        self.keys.send("UI_Down")  # go down
-        self.keys.send('UI_Up', hold=2)  # go to top row
+        self.keys.send("UI_Down")  # leave absolute top so Up does not wrap
+        self.keys.send('UI_Up', hold=0.4)  # top row (short hold — long holds wrap short lists)
         self.keys.send('UI_Right')
         sleep(0.35)
 
@@ -648,25 +812,32 @@ class EDNavigationPanel:
 
             item = Quad.from_rect(self.sub_reg['nav_pnl_location']['rect'])
             # Several orange rows can exist (station row + REQUEST DOCKING). Try each.
+            # Never OCR the whole panel — visible "REQUEST DOCKING" text is not proof of focus.
             candidates = self.ocr.get_highlighted_item_candidates(loc_panel, item, max_candidates=6)
-            if not candidates:
-                # Dedicated bottom-right action-button crop
-                if self.panel is not None:
-                    rd_quad = Quad.from_rect(self.sub_reg['request_docking']['rect'])
-                    rd_crop = crop_image_by_pct(self.panel, rd_quad)
-                    self._show_cv_image('nav_selected', rd_crop, ['ReqDock: action-button crop'])
-                    self._overlay_panel_region('dock_request_region', self.sub_reg['request_docking']['rect'],
-                                               (255, 165, 0), 5)
-                    candidates = [(rd_crop, None)]
-                    # Also consider whole location panel OCR as last resort
-                    candidates.append((loc_panel, None))
-                else:
-                    candidates = [(loc_panel, None)]
+            if not candidates and self.panel is not None:
+                rd_quad = Quad.from_rect(self.sub_reg['request_docking']['rect'])
+                rd_crop = crop_image_by_pct(self.panel, rd_quad)
+                self._show_cv_image('nav_selected', rd_crop, ['ReqDock: action-button crop'])
+                self._overlay_panel_region(
+                    'dock_request_region',
+                    self.sub_reg['request_docking']['rect'],
+                    (255, 165, 0),
+                    5,
+                )
+                # Only accept if this crop itself contains a highlight contour
+                rd_item = Quad.from_rect([0.0, 0.0, 0.35, 0.35])
+                rd_hl, rd_hl_quad = self.ocr.get_highlighted_item_in_image(
+                    rd_crop, rd_item, prefer_top=False
+                )
+                if rd_hl is not None:
+                    candidates = [(rd_hl, rd_hl_quad)]
 
             ok = False
             sim = 0.0
             img_selected = None
             sel_quad = None
+            if not candidates:
+                logger.info('Request docking: no highlighted candidates')
             for crop, quad in candidates:
                 if crop is None:
                     continue
@@ -745,16 +916,21 @@ class EDNavigationPanel:
         return re.sub(r'\s+', ' ', cleaned).strip()
 
     def _nav_row_matches(self, dst_name: str, ocr_textlist) -> tuple[bool, float, str]:
-        """Compare destination name to OCR text (row or full panel)."""
+        """Compare destination name to OCR text (row or full panel).
+
+        Locked rows OCR as '< NAME >' — strip markers before similarity so the
+        lock brackets do not reduce the match score.
+        """
         ocr_clean = self._nav_text_blob(ocr_textlist)
         want = (dst_name or '').strip()
         if not want:
             return False, 0.0, ocr_clean
         if not ocr_clean:
             return False, 0.0, ''
-        sim = self.ocr.string_similarity(want.upper(), ocr_clean.upper())
+        ocr_name = self._strip_nav_lock_markers(ocr_clean)
+        sim = self.ocr.string_similarity(want.upper(), ocr_name.upper())
         want_u = want.upper()
-        ocr_u = ocr_clean.upper()
+        ocr_u = ocr_name.upper()
         ocr_compact = ocr_u.replace(' ', '')
         want_compact = want_u.replace(' ', '')
         if want_compact and want_compact in ocr_compact:
@@ -782,56 +958,80 @@ class EDNavigationPanel:
             return None
         return None
 
+    def _entries_from_ocr_data(self, ocr_data) -> list[dict]:
+        """Flatten PaddleOCR result objects into {'text','cy'} entries."""
+        entries: list[dict] = []
+        if not ocr_data:
+            return entries
+        for res in ocr_data:
+            if res is None:
+                continue
+            texts = list(res.get('rec_texts') or [])
+            # Do not use `a or b` on numpy arrays — truth value is ambiguous
+            boxes = None
+            for key in ('rec_boxes', 'dt_polys', 'rec_polys', 'dt_boxes'):
+                cand = None
+                try:
+                    cand = res[key]
+                except Exception:
+                    try:
+                        cand = getattr(res, key, None)
+                    except Exception:
+                        cand = None
+                if cand is None:
+                    continue
+                try:
+                    n = len(cand)
+                except Exception:
+                    n = 0
+                if n > 0:
+                    boxes = cand
+                    break
+            if boxes is None:
+                boxes = []
+            for i, text in enumerate(texts):
+                t = str(text).strip()
+                if not t:
+                    continue
+                box = None
+                try:
+                    if i < len(boxes):
+                        box = boxes[i]
+                except Exception:
+                    box = None
+                cy = self._box_center_y(box)
+                if cy is None:
+                    cy = float(i * 20)
+                entries.append({'text': t, 'cy': cy})
+        return entries
+
     def _ocr_nav_rows(self, image) -> list[dict]:
         """OCR the visible nav list into rows sorted top→bottom.
 
         Each row: {'text': str, 'cy': float}. Nearby glyphs (name + Ls) are merged by Y.
+        Tries raw + orange-text enhance and keeps the richer pass.
         """
         if image is None or getattr(image, 'size', 0) == 0:
             return []
-        ocr_data, _texts = self.ocr.image_ocr(image, name='nav_list_rows')
-        entries: list[dict] = []
-        if ocr_data:
-            for res in ocr_data:
-                if res is None:
-                    continue
-                texts = list(res.get('rec_texts') or [])
-                # Do not use `a or b` on numpy arrays — truth value is ambiguous
-                boxes = None
-                for key in ('rec_boxes', 'dt_polys', 'rec_polys', 'dt_boxes'):
-                    cand = None
-                    try:
-                        cand = res[key]
-                    except Exception:
-                        try:
-                            cand = getattr(res, key, None)
-                        except Exception:
-                            cand = None
-                    if cand is None:
-                        continue
-                    try:
-                        n = len(cand)
-                    except Exception:
-                        n = 0
-                    if n > 0:
-                        boxes = cand
-                        break
-                if boxes is None:
-                    boxes = []
-                for i, text in enumerate(texts):
-                    t = str(text).strip()
-                    if not t:
-                        continue
-                    box = None
-                    try:
-                        if i < len(boxes):
-                            box = boxes[i]
-                    except Exception:
-                        box = None
-                    cy = self._box_center_y(box)
-                    if cy is None:
-                        cy = float(i * 20)
-                    entries.append({'text': t, 'cy': cy})
+
+        ocr_data_raw, _texts_raw = self.ocr.image_ocr(image, name='nav_list_rows')
+        entries_raw = self._entries_from_ocr_data(ocr_data_raw)
+
+        enhanced = self.ocr._enhance_orange_text_for_ocr(image)
+        ocr_data_enh, _texts_enh = self.ocr.image_ocr(enhanced, name='nav_list_rows_enh')
+        entries_enh = self._entries_from_ocr_data(ocr_data_enh)
+
+        score_raw = self.ocr._ocr_textlist_score([e['text'] for e in entries_raw])
+        score_enh = self.ocr._ocr_textlist_score([e['text'] for e in entries_enh])
+        if score_enh > score_raw:
+            entries = entries_enh
+            logger.debug(
+                f'Nav list OCR: using enhanced pass '
+                f'(score {score_enh} > raw {score_raw}, tokens={len(entries_enh)})'
+            )
+        else:
+            entries = entries_raw
+
         if not entries:
             # Fallback: reading-order textlist without geometry
             simple = self.ocr.image_simple_ocr(image, name='nav_list_rows_simple') or []
@@ -909,16 +1109,17 @@ class EDNavigationPanel:
         highlight_cy: float | None,
         img_h: int,
     ) -> bool:
-        """True when the orange selection is pinned to the bottom of the visible list.
+        """True when the orange selection is pinned to the last visible row.
 
         After overshooting while going Down, ED keeps the highlight on the last visible
-        row while the target sits higher in the list.
+        row while the target sits higher in the list. Only the *last* row counts —
+        treating n-2 as bottom blocked Down onto the final visible station.
         """
         if n_rows <= 0:
             return False
-        if highlight_i is not None and highlight_i >= max(0, n_rows - 2):
+        if highlight_i is not None and highlight_i >= n_rows - 1:
             return True
-        if highlight_cy is not None and img_h > 0 and (highlight_cy / img_h) >= 0.78:
+        if highlight_cy is not None and img_h > 0 and (highlight_cy / img_h) >= 0.90:
             return True
         return False
 
@@ -943,15 +1144,23 @@ class EDNavigationPanel:
         highlight_cy: float | None,
         img_h: int,
     ) -> tuple[bool, int | None]:
-        """True if highlight contour aligns with the known target row."""
+        """True if highlight contour aligns with the known target row.
+
+        Never accept cy-within-tol when the nearest row is a neighbor — that caused
+        false locks on dense nav lists.
+        """
         if target_i < 0 or not rows or target_i >= len(rows):
             return False, highlight_i
-        tgt_cy = rows[target_i]['cy']
+        if highlight_i is not None:
+            if highlight_i == target_i:
+                return True, highlight_i
+            return False, highlight_i
+        if highlight_cy is None:
+            return False, highlight_i
+        nearest = min(range(len(rows)), key=lambda i: abs(rows[i]['cy'] - highlight_cy))
         tol = self._row_tol(img_h)
-        if highlight_i is not None and highlight_i == target_i:
-            return True, highlight_i
-        if highlight_cy is not None and abs(highlight_cy - tgt_cy) <= tol:
-            return True, target_i if highlight_i is None else highlight_i
+        if nearest == target_i and abs(highlight_cy - rows[target_i]['cy']) <= tol:
+            return True, target_i
         return False, highlight_i
 
     def _snapshot_nav_seek(
@@ -1024,6 +1233,7 @@ class EDNavigationPanel:
         target_cy: float | None,
         list_may_have_scrolled: bool,
         rows: list[dict] | None = None,
+        target_i: int | None = None,
     ) -> bool:
         """Cheap post-move check: contour vs cached target Y; full OCR only if needed."""
         loc_panel = self.capture_location_panel()
@@ -1038,15 +1248,23 @@ class EDNavigationPanel:
             and target_cy is not None
             and highlight_cy is not None
             and abs(highlight_cy - target_cy) <= tol
+            and rows
+            and target_i is not None
+            and 0 <= target_i < len(rows)
         ):
-            logger.info(
-                f"Nav fast-verify OK (geo): want={dst_name!r} "
-                f"cy={highlight_cy:.0f}~{target_cy:.0f}"
+            nearest = min(
+                range(len(rows)), key=lambda i: abs(rows[i]['cy'] - highlight_cy)
             )
-            return True
+            if nearest == target_i:
+                logger.info(
+                    f"Nav fast-verify OK (geo): want={dst_name!r} "
+                    f"cy={highlight_cy:.0f}~{target_cy:.0f} i={target_i}"
+                )
+                return True
 
-        # List may have scrolled, or cy miss — one list OCR
-        snap = self._snapshot_nav_seek(dst_name, item, rows=None, loc_panel=loc_panel)
+        # Re-OCR list when scrolled / ambiguous; reuse rows only if still valid
+        reuse = rows if (not list_may_have_scrolled and rows) else None
+        snap = self._snapshot_nav_seek(dst_name, item, rows=reuse, loc_panel=loc_panel)
         if snap is None:
             return False
         logger.info(
@@ -1122,7 +1340,12 @@ class EDNavigationPanel:
                     or abs(delta) >= max(3, len(rows) - 1)
                 )
                 return self._verify_highlight_fast(
-                    dst_name, item, target_cy, may_scroll, rows=rows
+                    dst_name,
+                    item,
+                    target_cy,
+                    may_scroll,
+                    rows=rows,
+                    target_i=ti if ti >= 0 else None,
                 )
 
             # --- Overshoot correction: highlight at bottom + target above → Up ---
@@ -1194,14 +1417,14 @@ class EDNavigationPanel:
                     self._apply_nav_delta(-nudge)
                 return False
 
-            if delta > 0 and snap['at_bottom']:
+            # Refuse Down only on true overshoot (target higher). If target is below
+            # while pinned at bottom, Down is correct — the list will scroll.
+            if delta > 0 and snap['at_bottom'] and ti < hi:
                 logger.info(
-                    "Nav seek: refused Down while highlight already at bottom — "
+                    "Nav seek: refused Down while overshot at bottom — "
                     f"forcing Up toward target (i={ti})"
                 )
-                delta = ti - hi
-                if delta >= 0:
-                    delta = -max(1, hi - ti) if ti < hi else -1
+                delta = -max(1, hi - ti)
 
             logger.info(
                 f"Nav seek: delta={delta} ({'Down' if delta > 0 else 'Up'} x{abs(delta)})"

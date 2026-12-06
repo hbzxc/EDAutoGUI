@@ -3,7 +3,6 @@ import time
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-from paddleocr import PaddleOCR
 from strsimpy import SorensenDice
 from strsimpy.jaro_winkler import JaroWinkler
 from strsimpy.normalized_levenshtein import NormalizedLevenshtein
@@ -29,23 +28,29 @@ class OCR:
         """
         self.ap = ed_ap
         self.screen = screen
-        if self.ap.config['OCRMobile']:
-            self.paddleocr = PaddleOCR(
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=False,
-                text_detection_model_name="PP-OCRv5_mobile_det",
-                text_recognition_model_name="en_PP-OCRv5_mobile_rec")  # text detection + text recognition
-        else:
-            self.paddleocr = PaddleOCR(
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=False)  # text detection + text recognition
+        # Lazy-import paddleocr (~6s) so GUI launch is not blocked by it.
+        self.paddleocr = self._create_paddleocr()
 
         # Class for text similarity metrics
         self.jarowinkler = JaroWinkler()
         self.sorensendice = SorensenDice()
         self.normalized_levenshtein = NormalizedLevenshtein()
+
+    def _create_paddleocr(self):
+        from paddleocr import PaddleOCR  # heavy; import only when OCR is first used
+        if self.ap.config['OCRMobile']:
+            return PaddleOCR(
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                text_detection_model_name="PP-OCRv5_mobile_det",
+                text_recognition_model_name="en_PP-OCRv5_mobile_rec",
+            )
+        return PaddleOCR(
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        )
 
     def _reinit_paddleocr(self):
         """ Reinitialize PaddleOCR after a failure. PaddleOCR's C++ layer can throw
@@ -54,19 +59,7 @@ class OCR:
         Creating a fresh instance prevents this. """
         try:
             logger.warning("Reinitializing PaddleOCR after failure.")
-            if self.ap.config['OCRMobile']:
-                self.paddleocr = PaddleOCR(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    text_detection_model_name="PP-OCRv5_mobile_det",
-                    text_recognition_model_name="en_PP-OCRv5_mobile_rec")  # text detection + text recognition
-            else:
-                self.paddleocr = PaddleOCR(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False)  # text detection + text recognition
-
+            self.paddleocr = self._create_paddleocr()
         except Exception as e:
             logger.error(f"Failed to reinitialize PaddleOCR: {e}")
 
@@ -102,6 +95,39 @@ class OCR:
         return self.normalized_levenshtein.similarity(s1_new, s2_new)
         # return self.sorensendice.similarity(s1_new, s2_new)
 
+    @staticmethod
+    def _prepare_image_for_ocr(image: MatLike) -> MatLike:
+        """Ensure BGR and upscale small crops so PaddleOCR can read short HUD labels."""
+        if image is None or getattr(image, 'size', 0) == 0:
+            return image
+        img = image
+        if len(img.shape) == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+        h, w = img.shape[:2]
+        scale = 1.0
+        if h < 64:
+            scale = max(scale, 64.0 / float(h))
+        if w < 200:
+            scale = max(scale, 200.0 / float(w))
+        scale = min(scale, 4.0)
+        if scale > 1.01:
+            img = cv2.resize(
+                img,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        return img
+
+    @staticmethod
+    def _ocr_textlist_score(textlist) -> int:
+        """Score OCR output by alphanumeric content length (prefer richer reads)."""
+        if not textlist:
+            return 0
+        joined = ' '.join(str(t).strip() for t in textlist if str(t).strip())
+        return sum(1 for c in joined if c.isalnum())
+
     def image_ocr(self, image, name=''):
         """ Perform OCR with no filtering. Returns the full OCR data and a simplified list of strings.
         This routine is slower than the simplified OCR.
@@ -118,8 +144,7 @@ class OCR:
         if image is None or getattr(image, 'size', 0) == 0:
             return None, None
         try:
-            # Remove Alpha channel if it exists
-            image2 = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+            image2 = self._prepare_image_for_ocr(image)
             ocr_data = self.paddleocr.predict(image2)
 
             if ocr_data is None:
@@ -169,8 +194,7 @@ class OCR:
         # start_time = time.time()
 
         try:
-            # Remove Alpha channel if it exists
-            image2 = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+            image2 = self._prepare_image_for_ocr(image)
             ocr_data = self.paddleocr.predict(image2)
 
             # elapsed_time = time.time() - start_time
@@ -220,14 +244,29 @@ class OCR:
         if img_selected is None:
             return None, None, None, None
 
-        ocr_data, ocr_textlist = self.image_ocr(img_selected, name)
-        # Dark-on-orange HUD text sometimes needs a contrast boost for PaddleOCR
-        if (ocr_data is None or not ocr_textlist) and img_selected is not None:
-            boosted = self._boost_highlight_for_ocr(img_selected)
-            ocr_data, ocr_textlist = self.image_ocr(boosted, name + '_boost')
+        # Multi-pass: pick richest alphanumeric read (mangled text is not "good enough")
+        variants = [
+            ('', img_selected),
+            ('_boost', self._boost_highlight_for_ocr(img_selected)),
+            ('_debloom', self._debloom_highlight_for_ocr(img_selected)),
+        ]
+        best_data = None
+        best_textlist = None
+        best_score = -1
+        best_suffix = ''
+        for suffix, variant in variants:
+            ocr_data, ocr_textlist = self.image_ocr(variant, name + suffix)
+            score = self._ocr_textlist_score(ocr_textlist)
+            if score > best_score:
+                best_score = score
+                best_data = ocr_data
+                best_textlist = ocr_textlist
+                best_suffix = suffix
 
-        if ocr_data is not None:
-            return img_selected, ocr_data, ocr_textlist, quad
+        if best_data is not None and best_score > 0:
+            if best_suffix:
+                logger.debug(f'Highlight OCR best pass={best_suffix or "raw"} score={best_score} ({name})')
+            return img_selected, best_data, best_textlist, quad
 
         # Contour found but OCR empty — still return crop so caller can distinguish cases
         logger.warning(f'Highlighted region found but OCR returned no text ({name})')
@@ -246,6 +285,48 @@ class OCR:
         return cv2.cvtColor(enh, cv2.COLOR_GRAY2BGR)
 
     @staticmethod
+    def _debloom_highlight_for_ocr(image: MatLike) -> MatLike:
+        """Re-open letter holes filled by high Interface Brightness bloom, then CLAHE."""
+        if image is None or getattr(image, 'size', 0) == 0:
+            return image
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        inv = cv2.bitwise_not(gray)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        opened = cv2.morphologyEx(inv, cv2.MORPH_OPEN, kernel, iterations=1)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        enh = clahe.apply(opened)
+        return cv2.cvtColor(enh, cv2.COLOR_GRAY2BGR)
+
+    @staticmethod
+    def _enhance_orange_text_for_ocr(image: MatLike) -> MatLike:
+        """Mild contrast boost for orange/bright HUD text on dark backgrounds (nav lists)."""
+        if image is None or getattr(image, 'size', 0) == 0:
+            return image
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        orange1 = cv2.inRange(hsv, np.array([5, 40, 80]), np.array([25, 255, 255]))
+        orange2 = cv2.inRange(hsv, np.array([170, 40, 80]), np.array([180, 255, 255]))
+        bright = cv2.inRange(hsv, np.array([0, 0, 120]), np.array([180, 255, 255]))
+        mask = cv2.bitwise_or(cv2.bitwise_or(orange1, orange2), bright)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enh = clahe.apply(gray)
+        out = gray.copy()
+        out[mask > 0] = enh[mask > 0]
+        return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+
+    @staticmethod
+    def _hsv_highlight_mask(hsv: MatLike, tight: bool) -> MatLike:
+        """HSV mask for solid HUD highlights. Tight = orange/blue band; wide = legacy bright."""
+        if tight:
+            # Elite orange (incl. hue wrap) + station-services blue highlights
+            orange1 = cv2.inRange(hsv, np.array([5, 80, 120]), np.array([25, 255, 255]))
+            orange2 = cv2.inRange(hsv, np.array([170, 80, 120]), np.array([180, 255, 255]))
+            blue = cv2.inRange(hsv, np.array([90, 60, 100]), np.array([130, 255, 255]))
+            return cv2.bitwise_or(cv2.bitwise_or(orange1, orange2), blue)
+        # Legacy wide mask: dim Interface Brightness still works
+        return cv2.inRange(hsv, np.array([0, 60, 100]), np.array([180, 255, 255]))
+
+    @staticmethod
     def _safe_imwrite(path: str, image) -> None:
         try:
             import os
@@ -254,8 +335,68 @@ class OCR:
         except Exception:
             pass
 
-    @staticmethod
-    def get_highlighted_item_in_image(image, item: Quad, prefer_top: bool = True) -> (MatLike, Quad):
+    def _debug_imwrite(self, path: str, image) -> None:
+        if getattr(self.ap, 'debug_ocr', False):
+            OCR._safe_imwrite(path, image)
+
+    def _highlight_candidates_from_mask(
+        self,
+        image: MatLike,
+        mask: MatLike,
+        min_w: float,
+        min_h: float,
+        prefer_top: bool,
+        debug: bool = False,
+    ) -> list[tuple]:
+        """Contour-score highlight boxes from an HSV mask. Returns [(score, x, y, w, h), ...]."""
+        img_h, img_w = image.shape[:2]
+        masked_image = cv2.bitwise_and(image, image, mask=mask)
+        if debug:
+            self._debug_imwrite('test/nav-panel/out/2-masked.png', masked_image)
+
+        gray = cv2.cvtColor(masked_image, cv2.COLOR_BGR2GRAY)
+        if debug:
+            self._debug_imwrite('test/nav-panel/out/3-gray.png', gray)
+
+        _ret, thresh1 = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
+        if debug:
+            self._debug_imwrite('test/nav-panel/out/4-thresh1.png', thresh1)
+
+        k = int(min(img_w * min_w, img_h * min_h) / 10)
+        k = max(2, min(k, 8))
+        opening = cv2.morphologyEx(thresh1, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+        if debug:
+            self._debug_imwrite('test/nav-panel/out/5-opened.png', opening)
+
+        contours, _hierarchy = cv2.findContours(opening, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if debug:
+            output = image.copy()
+            cv2.drawContours(output, contours, -1, (0, 255, 0), 2)
+            self._debug_imwrite('test/nav-panel/out/6-contours.png', output)
+
+        max_aspect = 40.0 if not prefer_top else 12.0
+        min_w_px = img_w * min_w * (0.5 if not prefer_top else 0.85)
+        min_h_px = img_h * min_h * 0.85
+        candidates = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w > min_w_px and h > min_h_px:
+                area = w * h
+                aspect = w / max(h, 1)
+                if aspect > max_aspect:
+                    continue
+                if h < max(6, int(img_h * 0.015)):
+                    continue
+                score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
+                if not prefer_top and aspect >= 8.0:
+                    score = area * 2.0
+                if prefer_top:
+                    score *= (1.0 + max(0.0, 1.0 - (y / max(img_h, 1))))
+                candidates.append((score, x, y, w, h))
+        candidates.sort(key=lambda t: t[0], reverse=True)
+        return candidates
+
+    def get_highlighted_item_in_image(self, image, item: Quad, prefer_top: bool = True) -> (MatLike, Quad):
         """ Attempts to find a selected item in an image. The selected item is identified by being solid orange or blue
         rectangle with dark text, instead of orange/blue text on a dark background.
         The image of the first item matching the criteria and minimum width and height is returned
@@ -271,90 +412,32 @@ class OCR:
 
         min_w = item.width
         min_h = item.height
-
-        # Existing size
         img_h, img_w, _ = image.shape
 
-        # The input image
-        OCR._safe_imwrite('test/nav-panel/out/1-input.png', image)
+        self._debug_imwrite('test/nav-panel/out/1-input.png', image)
 
-        # Perform HSV mask. Thresholds are intentionally moderate: Elite's
-        # "Interface Brightness" at ~0.2 keeps selected orange below V=180.
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        lower_range = np.array([0, 60, 100])
-        upper_range = np.array([255, 255, 255])
-        mask = cv2.inRange(hsv, lower_range, upper_range)
-        masked_image = cv2.bitwise_and(image, image, mask=mask)
-        OCR._safe_imwrite('test/nav-panel/out/2-masked.png', masked_image)
-
-        # Convert to gray scale and invert
-        gray = cv2.cvtColor(masked_image, cv2.COLOR_BGR2GRAY)
-        OCR._safe_imwrite('test/nav-panel/out/3-gray.png', gray)
-
-        # Convert to B&W to allow FindContours to find rectangles.
-        ret, thresh1 = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)  # | cv2.THRESH_BINARY_INV)
-        OCR._safe_imwrite('test/nav-panel/out/4-thresh1.png', thresh1)
-
-        # Perform opening. Opening  is just another name of erosion followed by dilation. This will remove specs and
-        # edges and then embolden the remaining edges. This works to remove text and stray lines.
-        # Cap kernel size so short highlights (e.g. CONTACTS / TARGET tabs) are not eroded away.
-        k = int(min(img_w * min_w, img_h * min_h) / 10)  # Make kernel 10% of the smallest image side
-        k = max(2, min(k, 8))
-        kernel = np.ones((k, k), np.uint8)
-        opening = cv2.morphologyEx(thresh1, cv2.MORPH_OPEN, kernel)
-        OCR._safe_imwrite('test/nav-panel/out/5-opened.png', opening)
-
-        # Finding contours in B&W image. White are the areas detected
-        contours, hierarchy = cv2.findContours(opening, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        output = image.copy()
-        cv2.drawContours(output, contours, -1, (0, 255, 0), 2)
-        OCR._safe_imwrite('test/nav-panel/out/6-contours.png', output)
-
-        # Prefer compact tab/row highlights. Contour order is unstable; "largest area"
-        # alone can pick the long orange underline under the tab bar.
-        candidates = []
-        # Nav list rows (prefer_top=False) are very wide on ultrawide; tab highlights are narrower.
-        max_aspect = 40.0 if not prefer_top else 12.0
-        min_w_px = img_w * min_w * (0.5 if not prefer_top else 0.85)
-        min_h_px = img_h * min_h * 0.85
-        for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            # Check the item is greater than 85% of the minimum width or height. Which allows for some variation.
-            if w > min_w_px and h > min_h_px:
-                area = w * h
-                aspect = w / max(h, 1)
-                # Skip hairline underlines / separators (nav rows may be aspect 15–30)
-                if aspect > max_aspect:
-                    continue
-                # Skip ultra-short hairlines even if aspect is OK
-                if h < max(6, int(img_h * 0.015)):
-                    continue
-                # Tab/row highlights are typically wider than tall
-                score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
-                if not prefer_top and aspect >= 8.0:
-                    # Prefer full-width list selection bars
-                    score = area * 2.0
-                # Prefer highlights nearer the top of the crop (tab bar only)
-                if prefer_top:
-                    score *= (1.0 + max(0.0, 1.0 - (y / max(img_h, 1))))
-                candidates.append((score, area, x, y, w, h))
+        # Tight orange/blue first (reduces bloom/glow false contours); wide fallback for dim UI
+        candidates = self._highlight_candidates_from_mask(
+            image, self._hsv_highlight_mask(hsv, tight=True), min_w, min_h, prefer_top, debug=True
+        )
+        if not candidates:
+            candidates = self._highlight_candidates_from_mask(
+                image, self._hsv_highlight_mask(hsv, tight=False), min_w, min_h, prefer_top, debug=True
+            )
 
         if candidates:
-            candidates.sort(key=lambda t: t[0], reverse=True)
-            _, _, x, y, w, h = candidates[0]
-            # Pad slightly so OCR keeps full glyphs at the crop edge
+            _score, x, y, w, h = candidates[0]
             pad = max(1, int(min(w, h) * 0.08))
             x0 = max(0, x - pad)
             y0 = max(0, y - pad)
             x1 = min(img_w, x + w + pad)
             y1 = min(img_h, y + h + pad)
             cropped = image[y0:y1, x0:x1]
-            OCR._safe_imwrite('test/nav-panel/out/7-selected_item.png', cropped)
+            self._debug_imwrite('test/nav-panel/out/7-selected_item.png', cropped)
             q = Quad.from_rect([x0 / img_w, y0 / img_h, x1 / img_w, y1 / img_h])
             return cropped, q
 
-        # No good matches, then return None
         return None, None
 
     @staticmethod
@@ -369,37 +452,40 @@ class OCR:
         min_w = item.width
         min_h = item.height
         img_h, img_w, _ = image.shape
-
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, np.array([0, 60, 100]), np.array([255, 255, 255]))
-        masked_image = cv2.bitwise_and(image, image, mask=mask)
-        gray = cv2.cvtColor(masked_image, cv2.COLOR_BGR2GRAY)
-        _, thresh1 = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
-        k = int(min(img_w * min_w, img_h * min_h) / 10)
-        k = max(2, min(k, 8))
-        opening = cv2.morphologyEx(thresh1, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
-        contours, _ = cv2.findContours(opening, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        candidates = []
-        # Include wide list rows (ultrawide) as well as compact action buttons
-        min_w_px = img_w * min_w * 0.5
-        min_h_px = img_h * min_h * 0.85
-        for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            if w > min_w_px and h > min_h_px:
-                aspect = w / max(h, 1)
-                if aspect > 40.0:
-                    continue
-                if h < max(6, int(img_h * 0.015)):
-                    continue
-                area = w * h
-                score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
-                # Slight preference for lower-right (action buttons like REQUEST DOCKING)
-                score *= (1.0 + 0.35 * (x / max(img_w, 1)))
-                score *= (1.0 + 0.25 * (y / max(img_h, 1)))
-                candidates.append((score, x, y, w, h))
+        def _collect(tight: bool) -> list[tuple]:
+            mask = OCR._hsv_highlight_mask(hsv, tight=tight)
+            masked_image = cv2.bitwise_and(image, image, mask=mask)
+            gray = cv2.cvtColor(masked_image, cv2.COLOR_BGR2GRAY)
+            _, thresh1 = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
+            k = int(min(img_w * min_w, img_h * min_h) / 10)
+            k = max(2, min(k, 8))
+            opening = cv2.morphologyEx(thresh1, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+            contours, _ = cv2.findContours(opening, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            found = []
+            min_w_px = img_w * min_w * 0.5
+            min_h_px = img_h * min_h * 0.85
+            for cnt in contours:
+                x, y, w, h = cv2.boundingRect(cnt)
+                if w > min_w_px and h > min_h_px:
+                    aspect = w / max(h, 1)
+                    if aspect > 40.0:
+                        continue
+                    if h < max(6, int(img_h * 0.015)):
+                        continue
+                    area = w * h
+                    score = area * (1.5 if 1.2 <= aspect <= 8.0 else 1.0)
+                    score *= (1.0 + 0.35 * (x / max(img_w, 1)))
+                    score *= (1.0 + 0.25 * (y / max(img_h, 1)))
+                    found.append((score, x, y, w, h))
+            found.sort(key=lambda t: t[0], reverse=True)
+            return found
 
-        candidates.sort(key=lambda t: t[0], reverse=True)
+        candidates = _collect(tight=True)
+        if not candidates:
+            candidates = _collect(tight=False)
+
         results = []
         for _, x, y, w, h in candidates[:max_candidates]:
             pad = max(1, int(min(w, h) * 0.08))

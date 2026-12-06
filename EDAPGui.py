@@ -1,7 +1,6 @@
 # import queue
 # import sys
 # import os
-# import threading
 # import kthread
 # from datetime import datetime
 # from time import sleep
@@ -9,6 +8,7 @@
 # import json
 # from pathlib import Path
 import subprocess
+import threading
 from typing import TypedDict
 
 import keyboard
@@ -40,6 +40,7 @@ from EDAPColonizeEditor import ColonizeEditorTab
 from ED_AP import *
 from EDAPWaypointEditor import WaypointEditorTab
 from EDTradeLoopsGui import TradeLoopsTab
+from EDPowerplayGui import PowerplayTab
 
 from EDlogger import logger
 from RPYLineEditor import line_editor
@@ -120,6 +121,7 @@ class APGui:
             'Supercruise Assist': "Will keep your ship pointed to target, \nyou target can only be a station for the autodocking to work.",
             'Waypoint Assist': "When selected, will prompt for the waypoint file. \nThe waypoint file contains System names that \nwill be entered into Galaxy Map and route plotted.",
             'Trade Loop Assist': "Runs the applied Spansh trade loop (waypoints/trade_loop.json).\nTargets stations by Nav Panel OCR name.\nApply a loop on the Trade Loops tab first.",
+            'Powerplay Reinforce Assist': "Runs the applied Powerplay reinforcement loop\n(waypoints/powerplay_reinforce.json).\nCollect at Stronghold/Fortified Power Contact,\ndeliver to a friendly system. Apply on the Powerplay tab first.",
             'Robigo Assist': "",
             'DSS Assist': "When selected, will perform DSS scans while you are traveling between stars.",
             'Single Waypoint Assist': "",
@@ -189,6 +191,7 @@ class APGui:
         self.SC_A_running = False
         self.WP_A_running = False
         self.TL_A_running = False
+        self.PP_A_running = False
         self.RO_A_running = False
         self.DSS_A_running = False
         self.SWP_A_running = False
@@ -272,8 +275,9 @@ class APGui:
         # Hotkeys
         self.setup_hotkeys()
 
-        # check for updates
-        self.check_updates()
+        # git fetch can take seconds — run in background while still using log_buffer
+        # (before gui_loaded) so Tk Listbox is not touched from this worker thread.
+        threading.Thread(target=self.check_updates, name='EDAP-UpdateCheck', daemon=True).start()
 
         sleep(0.25)  # Added because the custom tkinter takes longer to load? Without, you occasionally get errors
         # that the main thread is not in main loop.
@@ -281,6 +285,11 @@ class APGui:
         self.gui_loaded = True
         # Send a log entry which will flush out the buffer.
         self.callback('log', 'ED Autopilot loaded successfully.')
+
+        # Preload PaddleOCR after the window is up so the first nav/dock OCR is snappy
+        self.ed_ap.warmup_ocr_async(
+            on_done=lambda msg: self.root.after(0, lambda m=msg: self.log_msg(m))
+        )
 
     def setup_hotkeys(self):
         """ Enable or disable hotkeys.
@@ -339,6 +348,11 @@ class APGui:
             if 'Trade Loop Assist' in self.checkboxvar:
                 self.checkboxvar['Trade Loop Assist'].set(0)
                 self.check_cb('Trade Loop Assist')
+        elif msg == 'powerplay_reinforce_stop':
+            logger.debug("Detected 'powerplay_reinforce_stop' callback msg")
+            if 'Powerplay Reinforce Assist' in self.checkboxvar:
+                self.checkboxvar['Powerplay Reinforce Assist'].set(0)
+                self.check_cb('Powerplay Reinforce Assist')
         elif msg == 'robigo_stop':
             logger.debug("Detected 'robigo_stop' callback msg")
             self.checkboxvar['Robigo Assist'].set(0)
@@ -533,6 +547,7 @@ class APGui:
             for name in (
                 'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
                 'AFK Combat Assist', 'Robigo Assist', 'DSS Assist',
+                'Powerplay Reinforce Assist',
             ):
                 if name in self.lab_ck:
                     self.lab_ck[name].config(state='active')
@@ -553,6 +568,36 @@ class APGui:
         self.TL_A_running = False
         self.log_msg("Trade Loop Assist stop")
         self.ed_ap.vce.say("Trade Loop Assist Off")
+        self.update_statusline("Idle")
+
+    def start_powerplay_reinforce(self):
+        logger.debug("Entered: start_powerplay_reinforce")
+        if not self.ed_ap.ensure_powerplay_reinforce_waypoints():
+            self.PP_A_running = False
+            self.checkboxvar['Powerplay Reinforce Assist'].set(0)
+            for name in (
+                'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
+                'Trade Loop Assist', 'AFK Combat Assist', 'Robigo Assist', 'DSS Assist',
+            ):
+                if name in self.lab_ck:
+                    self.lab_ck[name].config(state='active')
+            return
+        if hasattr(self, 'waypoint_editor_tab') and self.waypoint_editor_tab:
+            try:
+                self.waypoint_editor_tab.editor_load_waypoint_file('./waypoints/powerplay_reinforce.json')
+            except Exception:
+                pass
+        self.ed_ap.set_powerplay_reinforce_assist(True)
+        self.PP_A_running = True
+        self.log_msg("Powerplay Reinforce Assist start")
+        self.ed_ap.vce.say("Powerplay Reinforce Assist On")
+
+    def stop_powerplay_reinforce(self):
+        logger.debug("Entered: stop_powerplay_reinforce")
+        self.ed_ap.set_powerplay_reinforce_assist(False)
+        self.PP_A_running = False
+        self.log_msg("Powerplay Reinforce Assist stop")
+        self.ed_ap.vce.say("Powerplay Reinforce Assist Off")
         self.update_statusline("Idle")
 
     def start_robigo(self):
@@ -968,6 +1013,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_fsd()
 
             elif self.checkboxvar['FSD Route Assist'].get() == 0 and self.FSD_A_running == True:
@@ -978,6 +1025,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if field == 'Supercruise Assist':
             if self.checkboxvar['Supercruise Assist'].get() == 1 and self.SC_A_running == False:
@@ -987,6 +1036,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_sc()
 
             elif self.checkboxvar['Supercruise Assist'].get() == 0 and self.SC_A_running == True:
@@ -997,6 +1048,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if field == 'Waypoint Assist':
             if self.checkboxvar['Waypoint Assist'].get() == 1 and self.WP_A_running == False:
@@ -1006,6 +1059,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_waypoint()
 
             elif self.checkboxvar['Waypoint Assist'].get() == 0 and self.WP_A_running == True:
@@ -1016,6 +1071,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if field == 'Trade Loop Assist':
             if self.checkboxvar['Trade Loop Assist'].get() == 1 and self.TL_A_running == False:
@@ -1025,6 +1082,8 @@ class APGui:
                 self.lab_ck['AFK Combat Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_trade_loop()
 
             elif self.checkboxvar['Trade Loop Assist'].get() == 0 and self.TL_A_running == True:
@@ -1032,6 +1091,29 @@ class APGui:
                 self.lab_ck['FSD Route Assist'].config(state='active')
                 self.lab_ck['Supercruise Assist'].config(state='active')
                 self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['AFK Combat Assist'].config(state='active')
+                self.lab_ck['Robigo Assist'].config(state='active')
+                self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+
+        if field == 'Powerplay Reinforce Assist':
+            if self.checkboxvar['Powerplay Reinforce Assist'].get() == 1 and self.PP_A_running == False:
+                self.lab_ck['FSD Route Assist'].config(state='disabled')
+                self.lab_ck['Supercruise Assist'].config(state='disabled')
+                self.lab_ck['Waypoint Assist'].config(state='disabled')
+                self.lab_ck['Trade Loop Assist'].config(state='disabled')
+                self.lab_ck['AFK Combat Assist'].config(state='disabled')
+                self.lab_ck['Robigo Assist'].config(state='disabled')
+                self.lab_ck['DSS Assist'].config(state='disabled')
+                self.start_powerplay_reinforce()
+
+            elif self.checkboxvar['Powerplay Reinforce Assist'].get() == 0 and self.PP_A_running == True:
+                self.stop_powerplay_reinforce()
+                self.lab_ck['FSD Route Assist'].config(state='active')
+                self.lab_ck['Supercruise Assist'].config(state='active')
+                self.lab_ck['Waypoint Assist'].config(state='active')
+                self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['AFK Combat Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
@@ -1044,6 +1126,8 @@ class APGui:
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_robigo()
 
             elif self.checkboxvar['Robigo Assist'].get() == 0 and self.RO_A_running == True:
@@ -1054,6 +1138,8 @@ class APGui:
                 self.lab_ck['Waypoint Assist'].config(state='active')
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if field == 'AFK Combat Assist':
             if self.checkboxvar['AFK Combat Assist'].get() == 1:
@@ -1065,6 +1151,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
                 self.lab_ck['DSS Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
 
             elif self.checkboxvar['AFK Combat Assist'].get() == 0:
                 self.ed_ap.set_afk_combat_assist(False)
@@ -1075,6 +1163,8 @@ class APGui:
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
                 self.lab_ck['DSS Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if field == 'DSS Assist':
             if self.checkboxvar['DSS Assist'].get() == 1:
@@ -1084,6 +1174,8 @@ class APGui:
                 self.lab_ck['Waypoint Assist'].config(state='disabled')
                 self.lab_ck['Trade Loop Assist'].config(state='disabled')
                 self.lab_ck['Robigo Assist'].config(state='disabled')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
                 self.start_dss()
 
             elif self.checkboxvar['DSS Assist'].get() == 0:
@@ -1094,6 +1186,8 @@ class APGui:
                 self.lab_ck['Waypoint Assist'].config(state='active')
                 self.lab_ck['Trade Loop Assist'].config(state='active')
                 self.lab_ck['Robigo Assist'].config(state='active')
+                if 'Powerplay Reinforce Assist' in self.lab_ck:
+                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
 
         if self.checkboxvar['Enable Randomness'].get():
             self.ed_ap.set_randomness(True)
@@ -1220,7 +1314,11 @@ class APGui:
 
     def gui_gen(self, win):
 
-        modes_check_fields = ('FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist', 'Trade Loop Assist', 'Robigo Assist', 'AFK Combat Assist', 'DSS Assist')
+        modes_check_fields = (
+            'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
+            'Trade Loop Assist', 'Powerplay Reinforce Assist',
+            'Robigo Assist', 'AFK Combat Assist', 'DSS Assist',
+        )
         autopilot_entry_fields = ('Sun Bright Threshold', 'Nav Align Tries', 'Jump Tries', 'Docking Retries', 'Wait For Autodock')
         buttons_entry_fields = ('Start FSD', 'Start SC', 'Start Robigo', 'Stop All')
         refuel_entry_fields = ('Refuel Threshold', 'Scoop Timeout', 'Fuel Threshold Abort')
@@ -1288,6 +1386,14 @@ class APGui:
         self._nb.add(page_trade_loops, text="Trade Loops")
         self.trade_loops_tab = TradeLoopsTab(page_trade_loops, self.ed_ap, self)
         self.trade_loops_tab.frame.pack(fill="both", expand=True)
+
+        # === Powerplay Reinforcement ===
+        page_powerplay = ttk.Frame(self._nb)
+        page_powerplay.grid_columnconfigure(0, weight=1)
+        page_powerplay.grid_rowconfigure(0, weight=1)
+        self._nb.add(page_powerplay, text="Powerplay")
+        self.powerplay_tab = PowerplayTab(page_powerplay, self.ed_ap, self)
+        self.powerplay_tab.frame.pack(fill="both", expand=True)
 
         # === TCE Integration ===
         page_tce_integration = ttk.Frame(self._nb)

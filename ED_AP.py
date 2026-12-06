@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+import threading
 import traceback
 from math import atan, degrees, tan, radians
 import random
 from string import Formatter
+from time import perf_counter
 from tkinter import messagebox
 from typing import TypedDict
 
@@ -35,10 +37,18 @@ from NavRouteParser import NavRouteParser
 from OCR import OCR
 from EDNavigationPanel import EDNavigationPanel
 from Overlay import *
+from Screen import crop_image_by_pct
+from Screen_Regions import Quad
 from StatusParser import StatusParser
 from Voice import *
 from Robigo import *
 from TCE_Integration import TceIntegration
+from EDAP_data import (
+    ship_rpy_sc_50,
+    ship_rpy_sc_100,
+    GuiFocusNoFocus,
+    Flags2SupercruiseAssistActive,
+)
 
 """
 File:EDAP.py    EDAutopilot
@@ -61,6 +71,7 @@ class ScTargetAlignReturn(Enum):
     Lost = 1
     Found = 2
     Disengage = 3
+    Failed = 4  # Could not center (max iters / focus) — do not treat as Found
 
 
 class FSDAssistReturn(Enum):
@@ -117,6 +128,8 @@ class EDAutopilot:
         self.speed_demand = None  # 'Speed0', 'Speed50', 'Speed100', 'SCSpeed0', 'SCSpeed50' or 'SCSpeed100'
         self._tce_integration = None
         self._ocr = None
+        self._ocr_lock = threading.Lock()
+        self._ocr_warmup_started = False
         self._fss_screen = None
         self._mach_learn = None
         self._sc_disengage_active = False  # Is SC Disengage active
@@ -152,6 +165,7 @@ class EDAutopilot:
         self.afk_combat_assist_enabled = False
         self.waypoint_assist_enabled = False
         self.trade_loop_assist_enabled = False
+        self.powerplay_reinforce_assist_enabled = False
         self.robigo_assist_enabled = False
         self.dss_assist_enabled = False
         self.single_waypoint_enabled = False
@@ -229,8 +243,9 @@ class EDAutopilot:
         # self._nav_cor_y = 0.0  # Nav Point correction to yaw
         self.target_align_outer_lim = 1.0  # In deg. Anything outside of this range will cause alignment.
         self.target_align_inner_lim = 0.5  # In deg. Will stop alignment when in this range.
-        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.7))
-        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', True))
+        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.55))
+        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', False))
+        self._fusion_prefer_tar = True  # sticky compass/target fusion preference
         self.debug_show_compass_overlay = False
         self.debug_show_target_overlay = False
 
@@ -291,10 +306,41 @@ class EDAutopilot:
 
     @property
     def ocr(self) -> OCR:
-        """ Load OCR class when needed. """
-        if not self._ocr:
-            self._ocr = OCR(self, self.scr)
-        return self._ocr
+        """ Load OCR class when needed (thread-safe with background warmup). """
+        if self._ocr is not None:
+            return self._ocr
+        with self._ocr_lock:
+            if self._ocr is None:
+                self._ocr = OCR(self, self.scr)
+            return self._ocr
+
+    def warmup_ocr_async(self, on_done=None) -> None:
+        """Preload PaddleOCR on a daemon thread so the first assist is not stalled.
+
+        @param on_done: Optional callback(msg: str) invoked when warmup finishes
+            (success or failure). Caller should marshal to the UI thread if needed.
+        """
+        if self._ocr is not None or self._ocr_warmup_started:
+            return
+        self._ocr_warmup_started = True
+
+        def _worker():
+            try:
+                t0 = perf_counter()
+                logger.info('OCR warmup: loading PaddleOCR in background…')
+                _ = self.ocr  # constructs OCR + imports/loads paddle models
+                elapsed = perf_counter() - t0
+                msg = f'OCR ready ({elapsed:.1f}s)'
+                logger.info(f'OCR warmup: {msg}')
+                if on_done:
+                    on_done(msg)
+            except Exception as e:
+                logger.error(f'OCR warmup failed: {e}')
+                self._ocr_warmup_started = False
+                if on_done:
+                    on_done(f'OCR warmup failed: {e}')
+
+        threading.Thread(target=_worker, name='EDAP-OCR-Warmup', daemon=True).start()
 
     @property
     def fss_screen(self) -> EDFSS:
@@ -383,8 +429,11 @@ class EDAutopilot:
             "DisengageUseMatch": False,  # For 'Disengage' use old image match instead of OCR
             "target_align_outer_lim": 1.0,  # For test
             "target_align_inner_lim": 0.5,  # For test
-            "AlignCommandGain": 0.7,  # Fraction of error to command per align step (damps overshoot)
-            "AlignSelfCalibrate": True,  # On overshoot: update RPY curves + reverse-correct
+            "AlignCommandGain": 0.55,  # Fraction of error to command per align step (damps overshoot)
+            "AlignMaxPulseDeg": 3.5,  # Cap commanded deg per fine-align step (remeasure between)
+            "AlignMaxIters": 24,  # Abort fine-align oscillation after this many steps
+            "AlignOscillateFlips": 3,  # Sign flips before gain cut / settle
+            "AlignSelfCalibrate": False,  # On overshoot: update RPY curves (can contaminate rates)
             "Debug_ShowCompassOverlay": False,  # For test
             "Debug_ShowTargetOverlay": False,  # For test
             "GalMap_SystemSelectDelay": 0.5,  # Delay selecting the system when in galaxy map
@@ -406,8 +455,14 @@ class EDAutopilot:
             # After undock: wait for Advanced Docking Computer to clear the station
             # (landing gear up) before throttle/boost. Prevents boosting in the mailslot.
             "AutolaunchClearTimeout": 90.0,
-            "AutolaunchMinDelay": 8.0,
+            "AutolaunchMassLockedTimeout": 120.0,  # Extra wait if still MassLocked after clear timeout
+            "AutolaunchMassLockedClearHold": 1.5,  # Seconds MassLocked must stay off before clear
+            "AutolaunchMinDelay": 0.0,  # Optional floor before boost (banner OCR is primary)
             "AutolaunchClearExtraDelay": 3.0,
+            "AutolaunchOcrSim": 0.40,  # Similarity for "AUTO LAUNCH IN PROGRESS" OCR
+            "AutolaunchGoneHits": 2,  # Consecutive OCR misses after seeing banner = ADC done
+            "AutolaunchBannerGrace": 20.0,  # Seconds before fallback if banner never seen
+            "SupercruiseEngageTimeout": 90.0,  # Bound MassLocked/FSD-jump boost loops
             # Trade loop finder (Spansh)
             "TradeJumpRange": 0.0,  # 0 = use Loadout MaxJumpRange
             "TradeLoopDefaultJumpRange": 30.0,  # fallback if Loadout range unknown
@@ -418,6 +473,9 @@ class EDAutopilot:
             "TradeLoopCommodityQueries": 10,  # How many local buyables to query on Spansh sell search
             "TradeLoopParallelQueries": 6,  # Concurrent Spansh /commodity/sell requests
             "TradeLoopEnrichTradeRoute": False,  # Slow polled /trade/route job; off by default
+            "TradeLoopEnableReturnLeg": True,  # Discover buy-at-B / sell-at-A and rank by combined profit
+            "TradeLoopReturnExportsPerDest": 3,  # Max dest export commodities to probe for return
+            "TradeLoopReturnDestLimit": 12,  # Max unique destinations to search for return loads
             "TradeLoopAllowPlanetary": False,
             "TradeLoopAllowAsteroidBase": False,  # Often hidden by Nav filters; OCR can't target them
             "TradeLoopAllowPlayerOwned": False,
@@ -429,6 +487,15 @@ class EDAutopilot:
             "NavPanelDeltaSettle": 0.1,  # Pause after a row delta for HUD to update
             "NavPanelFineSelectSteps": 18,  # Row steps after name is visible
             "TradeLoopAllowPermit": True,
+            # Powerplay reinforcement (Spansh discovery + Power Contact)
+            "PowerplayPower": "",  # Override pledged Power if journal missing
+            "PowerplayDefaultJumpRange": 30.0,
+            "PowerplayMaxJumps": 3,
+            "PowerplayMaxArrivalLs": 0.0,
+            "PowerplayResultLimit": 20,
+            "PowerplayAllowPlanetary": False,
+            "PowerplayPickupSystemLimit": 12,
+            "PowerplayDeliverSystemLimit": 20,
         }
         # NOTE!!! When adding a new config value above, add the same after read_config() to set
         # a default value or an error will occur reading the new value!
@@ -522,12 +589,15 @@ class EDAutopilot:
         current_ship_cfg = self.ship_configs['Ship_Configs'][ship_type]
         # Check if the custom config has actual values (not just empty dict)
         if any(key in current_ship_cfg for key in ['RollRate', 'PitchRate', 'YawRate', 'SunPitchUp+Time']):
-            # Use custom configuration - this means it's been modified and saved to ship_configs.json
-            self.rollrate = current_ship_cfg.get('RollRate', 80.0)
-            self.pitchrate = current_ship_cfg.get('PitchRate', 33.0)
-            self.yawrate = current_ship_cfg.get('YawRate', 8.0)
-            self.sunpitchuptime = current_ship_cfg.get('SunPitchUp+Time', 0.0)
+            # Field-by-field merge — missing keys keep per-ship defaults, not generic 80/33/8
+            self.rollrate = current_ship_cfg.get('RollRate', self.rollrate)
+            self.pitchrate = current_ship_cfg.get('PitchRate', self.pitchrate)
+            self.yawrate = current_ship_cfg.get('YawRate', self.yawrate)
+            self.sunpitchuptime = current_ship_cfg.get('SunPitchUp+Time', self.sunpitchuptime)
             logger.info(f"Loaded your custom configuration for {ship_type} from ship_configs.json")
+
+        # Per-throttle seed rates: SCSpeed100 uses marx 100% table when available
+        sc100 = ship_rpy_sc_100.get(ship_type) if isinstance(ship_rpy_sc_100, dict) else None
 
         for spd_dmd in ['Speed0', 'Speed50', 'Speed100', 'SCSpeed0', 'SCSpeed50', 'SCSpeed100']:
             # Check RPY Calibration
@@ -536,24 +606,34 @@ class EDAutopilot:
                 current_ship_cfg[spd_dmd] = dict()
 
             spd_dmd_dict = current_ship_cfg[spd_dmd]
+            # Prefer throttle-appropriate published defaults for multi-ship baselines
+            if spd_dmd == 'SCSpeed100' and sc100:
+                seed_roll = float(sc100.get('RollRate', self.rollrate))
+                seed_pit = float(sc100.get('PitchRate', self.pitchrate))
+                seed_yaw = float(sc100.get('YawRate', self.yawrate))
+            else:
+                seed_roll = float(self.rollrate)
+                seed_pit = float(self.pitchrate)
+                seed_yaw = float(self.yawrate)
+
             if 'RollRate' not in spd_dmd_dict:
                 self.ap_ckb('log', "WARNING: Perform Roll Calibration on this ship.")
                 # Default roll rates at 5, 45 and 90 deg
-                spd_dmd_dict['RollRate'] = {"5.0": self.rollrate / 2,
-                                            "45.0": self.rollrate,
-                                            "60.0": self.rollrate}
+                spd_dmd_dict['RollRate'] = {"5.0": seed_roll / 2,
+                                            "45.0": seed_roll,
+                                            "60.0": seed_roll}
             if 'PitchRate' not in spd_dmd_dict:
                 self.ap_ckb('log', "WARNING: Perform Pitch Calibration on this ship.")
                 # Default pitch rates at 0.5, 30 and 90 deg
-                spd_dmd_dict['PitchRate'] = {"0.5": self.pitchrate / 2,
-                                             "30.0": self.pitchrate,
-                                             "60.0": self.pitchrate}
+                spd_dmd_dict['PitchRate'] = {"0.5": seed_pit / 2,
+                                             "30.0": seed_pit,
+                                             "60.0": seed_pit}
             if 'YawRate' not in spd_dmd_dict:
                 self.ap_ckb('log', "WARNING: Perform Yaw Calibration on this ship.")
                 # Default yaw rates at 0.5, 30 and 90 deg
-                spd_dmd_dict['YawRate'] = {"0.5": self.yawrate / 2,
-                                           "30.0": self.yawrate,
-                                           "60.0": self.yawrate}
+                spd_dmd_dict['YawRate'] = {"0.5": seed_yaw / 2,
+                                           "30.0": seed_yaw,
+                                           "60.0": seed_yaw}
 
     def update_overlay(self):
         """ Draw the overlay data on the ED Window """
@@ -569,6 +649,8 @@ class EDAutopilot:
                 ap_mode = "Waypoint Assist"
             elif self.trade_loop_assist_enabled:
                 ap_mode = "Trade Loop Assist"
+            elif self.powerplay_reinforce_assist_enabled:
+                ap_mode = "Powerplay Reinforce Assist"
             elif self.afk_combat_assist_enabled:
                 ap_mode = "AFK Combat Assist"
             elif self.dss_assist_enabled:
@@ -619,8 +701,8 @@ class EDAutopilot:
 
         self.target_align_outer_lim = self.config['target_align_outer_lim']
         self.target_align_inner_lim = self.config['target_align_inner_lim']
-        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.7))
-        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', True))
+        self.align_command_gain = float(self.config.get('AlignCommandGain', 0.55))
+        self.align_self_calibrate = bool(self.config.get('AlignSelfCalibrate', False))
 
         self.cv_view = self.config['Enable_CV_View']
         self.debug_show_compass_overlay = self.config['Debug_ShowCompassOverlay']
@@ -942,8 +1024,42 @@ class EDAutopilot:
         self.jn.ship_state()['interdicted'] = False  # reset flag
         return True
 
-    def get_nav_offset(self, scr_reg) -> CompassOffset | None:
+    @staticmethod
+    def _best_ml_match(matches, class_name: str, min_conf: float = 0.0):
+        """Pick highest-confidence YOLO box for a class (not the last overwrite)."""
+        best = None
+        best_pct = -1.0
+        if not matches:
+            return None
+        for ml in matches:
+            if ml.class_name != class_name:
+                continue
+            if ml.match_pct < min_conf:
+                continue
+            if ml.match_pct > best_pct:
+                best = ml
+                best_pct = ml.match_pct
+        return best
+
+    @staticmethod
+    def _navpoint_inside_compass(compass_q: Quad, nav_q: Quad, margin_frac: float = 0.05) -> bool:
+        """True if navpoint center lies inside the compass box (with small margin)."""
+        if compass_q is None or nav_q is None:
+            return False
+        if compass_q.width <= 1 or compass_q.height <= 1:
+            return False
+        cx = (nav_q.left + nav_q.right) * 0.5
+        cy = (nav_q.top + nav_q.bottom) * 0.5
+        mx = compass_q.width * margin_frac
+        my = compass_q.height * margin_frac
+        return (
+            (compass_q.left - mx) <= cx <= (compass_q.right + mx)
+            and (compass_q.top - my) <= cy <= (compass_q.bottom + my)
+        )
+
+    def get_nav_offset(self, scr_reg, image=None) -> CompassOffset | None:
         """ Determine the x,y offset from center of the compass of the nav point.
+        @param image: Optional pre-captured compass region (BGR/BGRA) for same-frame fusion.
         @return: Returns the x,y,z value as x,y in degrees (-90 to 90) and z as 1 or -1.
         {'x': x.xx, 'y': y.yy, 'z': -1.0|0.0|+1.0,'roll': r.rr, 'pit': p.pp, 'yaw': y.yy} | None
         Where 'roll' is:
@@ -951,45 +1067,41 @@ class EDAutopilot:
             0deg (12 o'clock) to
             180deg (6 o'clock clockwise)
         """
-        full_compass_image = None
-        # full_compass_image = scr_reg.capture_region(self.scr, 'compass', inv_col=False)
-        full_compass_image = scr_reg.capture_region_percent(self.scr, 'compass')
+        if image is None:
+            full_compass_image = scr_reg.capture_region_percent(self.scr, 'compass')
+        else:
+            full_compass_image = image
+        if full_compass_image is None or getattr(full_compass_image, 'size', 0) == 0:
+            return None
 
-        # ML test
-        max_val = 0.0
-        compass_quad = Quad()
-        # pt = [0.0, 0.0]
-        n_max_val = 0.0
-        n_compass_quad = Quad()
-        # n_pt = [0.0, 0.0]
-        b_max_val = 0.0
-        b_compass_quad = Quad()
-        # b_pt = [0.0, 0.0]
-        full_compass_image2 = cv2.cvtColor(full_compass_image, cv2.COLOR_BGRA2BGR)
-        ml_res = self.mach_learn.model_predict(ModelType.Compass, full_compass_image2, '')
-        if ml_res and len(ml_res) > 0:
-            for ml in ml_res:
-                if ml.class_name == 'compass':
-                    max_val = ml.match_pct
-                    compass_quad = ml.bounding_quad
-                    # pt = [compass_quad.left, compass_quad.top]
-                if ml.class_name == 'navpoint':
-                    n_max_val = ml.match_pct
-                    n_compass_quad = ml.bounding_quad
-                    # n_pt = [n_compass_quad.left, n_compass_quad.top]
-                if ml.class_name == 'navpoint-behind':
-                    b_max_val = ml.match_pct
-                    b_compass_quad = ml.bounding_quad
-                    # b_pt = [b_compass_quad.left, b_compass_quad.top]
+        if len(full_compass_image.shape) == 2:
+            full_compass_image2 = cv2.cvtColor(full_compass_image, cv2.COLOR_GRAY2BGR)
+        elif full_compass_image.shape[2] == 4:
+            full_compass_image2 = cv2.cvtColor(full_compass_image, cv2.COLOR_BGRA2BGR)
+        else:
+            full_compass_image2 = full_compass_image
 
-        # Enforce ML confidence floors (reject low-confidence detections)
         compass_floor = float(self.config.get('ml_min_conf_compass', scr_reg.compass_match_thresh))
         nav_floor = float(self.config.get('ml_min_conf_navpoint', scr_reg.navpoint_match_thresh))
-        if max_val < compass_floor:
-            max_val = 0.0
-        if n_max_val < nav_floor:
+
+        ml_res = self.mach_learn.model_predict(ModelType.Compass, full_compass_image2, '')
+        compass_m = self._best_ml_match(ml_res, 'compass', compass_floor)
+        nav_m = self._best_ml_match(ml_res, 'navpoint', nav_floor)
+        beh_m = self._best_ml_match(ml_res, 'navpoint-behind', nav_floor)
+
+        max_val = compass_m.match_pct if compass_m else 0.0
+        compass_quad = compass_m.bounding_quad if compass_m else Quad()
+        n_max_val = nav_m.match_pct if nav_m else 0.0
+        n_compass_quad = nav_m.bounding_quad if nav_m else Quad()
+        b_max_val = beh_m.match_pct if beh_m else 0.0
+        b_compass_quad = beh_m.bounding_quad if beh_m else Quad()
+
+        # Prefer navpoints that geometrically sit inside the compass
+        if compass_m and nav_m and not self._navpoint_inside_compass(compass_quad, n_compass_quad):
+            logger.debug('Rejecting navpoint outside compass bounds')
             n_max_val = 0.0
-        if b_max_val < nav_floor:
+        if compass_m and beh_m and not self._navpoint_inside_compass(compass_quad, b_compass_quad):
+            logger.debug('Rejecting navpoint-behind outside compass bounds')
             b_max_val = 0.0
 
         # Check compass
@@ -1143,9 +1255,10 @@ class EDAutopilot:
 
         return result
 
-    def get_target_offset(self, scr_reg, disable_auto_cal: bool = False) -> TargetOffset | None:
+    def get_target_offset(self, scr_reg, disable_auto_cal: bool = False, image=None) -> TargetOffset | None:
         """ Determine how far off we are from the target being in the middle of the screen
         (in this case the specified region).
+        @param image: Optional pre-captured target region (BGR/BGRA) for same-frame fusion.
         @return: {'roll': r.rr, 'pit': p.pp, 'yaw': y.yy, 'occ': True|False}, where all are in degrees
             Where 'roll' is:
             -180deg (6 o'clock anticlockwise) to
@@ -1153,51 +1266,41 @@ class EDAutopilot:
              180deg (6 o'clock clockwise)
             'occ' is True if the target is occluded, else False
         """
-        # Clear the overlays before grabbing image
-        # if self.debug_overlay:
-        #     self.overlay.overlay_remove_rect('target')
-        #     self.overlay.overlay_remove_floating_text('target')
-        #     self.overlay.overlay_remove_floating_text('target_rpy')
-        #     self.overlay.overlay_paint()
+        if image is None:
+            dst_image_unfiltered = scr_reg.capture_region_percent(self.scr, 'target')
+        else:
+            dst_image_unfiltered = image
+        if dst_image_unfiltered is None or getattr(dst_image_unfiltered, 'size', 0) == 0:
+            return None
 
-        # dst_image_unfiltered = scr_reg.capture_region(self.scr, 'target', inv_col=False)
-        dst_image_unfiltered = scr_reg.capture_region_percent(self.scr, 'target')
+        if len(dst_image_unfiltered.shape) == 2:
+            target_image2 = cv2.cvtColor(dst_image_unfiltered, cv2.COLOR_GRAY2BGR)
+        elif dst_image_unfiltered.shape[2] == 4:
+            target_image2 = cv2.cvtColor(dst_image_unfiltered, cv2.COLOR_BGRA2BGR)
+        else:
+            target_image2 = dst_image_unfiltered
 
-        # ML test
-        max_val = 0.0
-        maxVal_occ = 0.0
-        target_quad = Quad()
-        sel_pt = [0.0, 0.0]
-        pt = [0.0, 0.0]
-        pt_occ = [0.0, 0.0]
-        target_occ_quad = Quad()
-        target_image2 = cv2.cvtColor(dst_image_unfiltered, cv2.COLOR_BGRA2BGR)
-        ml_res = self.mach_learn.model_predict(ModelType.Target, target_image2, '')
-        if ml_res and len(ml_res) > 0:
-            for ml in ml_res:
-                if ml.class_name == 'target':
-                    max_val = ml.match_pct
-                    target_quad = ml.bounding_quad
-                    pt = [target_quad.left, target_quad.top]
-                if ml.class_name == 'target-occluded':
-                    maxVal_occ = ml.match_pct
-                    target_occ_quad = ml.bounding_quad
-                    pt_occ = [target_occ_quad.left, target_occ_quad.top]
-
-        dst_image = target_image2
-
-        # Enforce ML confidence floors
         target_floor = float(self.config.get('ml_min_conf_target', scr_reg.target_thresh))
         occ_floor = float(self.config.get('ml_min_conf_target_occluded', scr_reg.target_occluded_thresh))
-        if max_val < target_floor:
-            max_val = 0.0
-        if maxVal_occ < occ_floor:
-            maxVal_occ = 0.0
+
+        ml_res = self.mach_learn.model_predict(ModelType.Target, target_image2, '')
+        tar_m = self._best_ml_match(ml_res, 'target', target_floor)
+        occ_m = self._best_ml_match(ml_res, 'target-occluded', occ_floor)
+
+        max_val = tar_m.match_pct if tar_m else 0.0
+        maxVal_occ = occ_m.match_pct if occ_m else 0.0
+        target_quad = tar_m.bounding_quad if tar_m else Quad()
+        target_occ_quad = occ_m.bounding_quad if occ_m else Quad()
+        pt = [target_quad.left, target_quad.top] if tar_m else [0.0, 0.0]
+        pt_occ = [target_occ_quad.left, target_occ_quad.top] if occ_m else [0.0, 0.0]
+
+        dst_image = target_image2
 
         # Check if target is occluded
         tar_quad = Quad()
         occluded = False
         tar_conf = 0.0
+        sel_pt = [0.0, 0.0]
         if max_val > 0.0 or maxVal_occ > 0.0:
             if max_val >= maxVal_occ:
                 sel_pt = pt
@@ -1300,9 +1403,33 @@ class EDAutopilot:
         Gets the Navigation and Target offsets and determines the best match between the two.
         @return: A TypedDict representing the compass and/or target information.
         """
-        # Check Target and Compass
-        nav_off1 = self.get_nav_offset(self.scrReg)
-        tar_off1 = self.get_target_offset(self.scrReg)
+        # Same-frame capture: crop compass + target from one screenshot so fusion
+        # does not compare sensors from different moments of ship motion.
+        nav_off1 = None
+        tar_off1 = None
+        full = None
+        try:
+            full = self.scr.get_screen_full()
+        except Exception:
+            full = None
+        if full is not None and getattr(full, 'size', 0) > 0:
+            try:
+                compass_pct = self.scrReg.reg_pct.get('compass', {}).get('rect')
+                target_pct = self.scrReg.reg_pct.get('target', {}).get('rect')
+                if compass_pct and (compass_pct[2] - compass_pct[0]) > 0:
+                    compass_img = crop_image_by_pct(full, Quad.from_rect(compass_pct))
+                    nav_off1 = self.get_nav_offset(self.scrReg, image=compass_img)
+                if target_pct and (target_pct[2] - target_pct[0]) > 0:
+                    target_img = crop_image_by_pct(full, Quad.from_rect(target_pct))
+                    tar_off1 = self.get_target_offset(self.scrReg, image=target_img)
+            except Exception as e:
+                logger.debug(f"same-frame fusion crop failed: {e}")
+                nav_off1 = None
+                tar_off1 = None
+        if nav_off1 is None and tar_off1 is None:
+            # Fallback: independent region grabs
+            nav_off1 = self.get_nav_offset(self.scrReg)
+            tar_off1 = self.get_target_offset(self.scrReg)
         if nav_off1 and not tar_off1:
             # Compass detected and not target
             behind = nav_off1['z'] < 0
@@ -1319,36 +1446,47 @@ class EDAutopilot:
             return result
 
         elif tar_off1 and nav_off1:
-            # Target and Compass detected — prefer higher-confidence sensor when they disagree
+            # Target and Compass detected.
+            # Visible (non-occluded) HUD target is authoritative for fine centering —
+            # ML conf scores across classes are not comparable, and nav "behind" must
+            # not override a visible target (false Lost / thrash).
             pit_err = abs(nav_off1['pit'] - tar_off1['pit'])
             yaw_err = abs(nav_off1['yaw'] - tar_off1['yaw'])
             disagree_lim = float(self.config.get('fusion_disagree_deg', 2.0))
-
-            # Roll is not useful as a comparison because it goes wild when at p=0, y=0.
             disagree = pit_err > disagree_lim or yaw_err > disagree_lim
             if disagree:
-                self.ap_ckb('log', f'Compass-Target error p: {round(pit_err, 2)}deg y: {round(yaw_err, 2)}deg')
+                logger.debug(
+                    f'Compass-Target error p: {round(pit_err, 2)}deg y: {round(yaw_err, 2)}deg'
+                )
 
             nav_conf = float(nav_off1.get('conf', 0.0))
             tar_conf = float(tar_off1.get('conf', 0.0))
-            # Prefer target when sensors agree or target conf is >= nav conf; else prefer nav
-            use_target = (not disagree) or (tar_conf >= nav_conf)
-            behind = nav_off1['z'] < 0
+            occ: bool = bool(tar_off1['occ'])
+            behind_nav = nav_off1['z'] < 0
+
+            if not occ:
+                use_target = True
+            elif disagree and nav_conf > tar_conf + 0.15:
+                use_target = False
+            else:
+                use_target = bool(getattr(self, '_fusion_prefer_tar', True))
+
+            self._fusion_prefer_tar = use_target
             if use_target:
-                occ: bool = tar_off1['occ']
+                # Visible target is not behind; occluded may still be ahead of ship
                 result = {'roll': tar_off1['roll'], 'pit': tar_off1['pit'], 'yaw': tar_off1['yaw'],
-                          'tar_occ': occ, 'tar_behind': behind, 'used_nav': False, 'used_tar': True}
+                          'tar_occ': occ, 'tar_behind': False, 'used_nav': False, 'used_tar': True}
                 return result
             else:
                 self.bump_telemetry('fusion_prefer_nav')
-                logger.info(f'Fusion preferring compass (nav_conf={nav_conf:.2f} > tar_conf={tar_conf:.2f})')
+                logger.debug(f'Fusion preferring compass (nav_conf={nav_conf:.2f} tar_conf={tar_conf:.2f})')
                 result = {'roll': nav_off1['roll'], 'pit': nav_off1['pit'], 'yaw': nav_off1['yaw'],
-                          'tar_occ': False, 'tar_behind': behind, 'used_nav': True, 'used_tar': False}
+                          'tar_occ': False, 'tar_behind': behind_nav, 'used_nav': True, 'used_tar': False}
                 return result
 
         else:
             # Neither Target nor Compass detected
-            self.ap_ckb('log', 'Found neither Compass nor Target for destination offset.')
+            logger.debug('Found neither Compass nor Target for destination offset.')
             return None
 
     def sc_disengage_label_up(self, scr_reg) -> bool:
@@ -1556,8 +1694,10 @@ class EDAutopilot:
             if elapsed_time < 1.0:
                 sleep(1.0 - elapsed_time)
 
-        # Reset disengage latch, in case it was latched.
-        self._sc_disengage_active = False
+        # Do NOT clear _sc_disengage_active here. Leaving SC often races the main
+        # sc_assist loop: if we clear the latch first, the loop treats a successful
+        # drop as align_failed and skips dock(), then retries with 100% throttle.
+        # sc_assist consumes/clears the latch after handoff.
 
     def undock(self):
         """ Performs menu action to undock from Station """
@@ -1600,76 +1740,145 @@ class EDAutopilot:
         logger.warning(f'Undock wait timed out after {timeout}s (FlagsDocked still set or unclear)')
         return not self.status.get_flag(FlagsDocked)
 
+    def auto_launch_banner_visible(self) -> bool:
+        """True while center HUD shows AUTO LAUNCH IN PROGRESS (ADC undocking)."""
+        if self.status.get_gui_focus() != GuiFocusNoFocus:
+            return False
+        try:
+            want = self.locale["AUTO_LAUNCH_IN_PROGRESS_MSG"]
+        except Exception:
+            want = 'AUTO LAUNCH IN PROGRESS'
+        sim_match = float(self.config.get('AutolaunchOcrSim', 0.40) or 0.40)
+
+        try:
+            # equalize filter → grayscale; OCR expects BGR
+            image = self.scrReg.capture_region_filtered(self.scr, 'auto_launch')
+            if image is None or getattr(image, 'size', 0) == 0:
+                return False
+            if len(image.shape) == 2:
+                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+            ocr_textlist = self.ocr.image_simple_ocr(image, 'auto_launch')
+            blob = ''
+            if ocr_textlist is not None:
+                if isinstance(ocr_textlist, (list, tuple)):
+                    blob = ' '.join(str(t) for t in ocr_textlist)
+                else:
+                    blob = str(ocr_textlist)
+            blob_u = blob.upper()
+            sim = self.ocr.string_similarity(want, blob_u) if blob_u else 0.0
+            # Token fallback: OCR often splits LAUNCH / PROGRESS around the cyan icon
+            tokens_ok = (
+                'AUTO' in blob_u
+                and 'LAUNCH' in blob_u
+                and ('PROGRESS' in blob_u or 'IN' in blob_u)
+            )
+            matched = sim > sim_match or tokens_ok
+            if self.debug_ocr or matched:
+                logger.info(
+                    f"Auto Launch OCR: matched={matched} sim={sim:.3f} text={blob_u!r}"
+                )
+            if self.debug_overlay:
+                abs_rect = self.scrReg.reg['auto_launch']['rect']
+                self.overlay.overlay_rect1('auto_launch', abs_rect, (0, 255, 255), 2)
+                self.overlay.overlay_floating_text(
+                    'auto_launch',
+                    f'AL: {blob_u[:40]} sim={sim:.2f}',
+                    abs_rect[0],
+                    abs_rect[1] - 25,
+                    (0, 255, 255),
+                )
+                self.overlay.overlay_paint()
+            return matched
+        except Exception as e:
+            # Never let OCR/capture faults abort undock / Trade Loop Assist
+            logger.debug(f"Auto Launch OCR failed (treating as not visible): {e}")
+            return False
+
     def _wait_autolaunch_clear(self) -> None:
-        """Wait until Advanced Docking Computer has cleared the station before we boost.
+        """Wait until Advanced Docking Computer finishes Auto Launch before we boost.
 
-        FlagsDocked clears as soon as the pad releases you — still inside the mailslot.
-        Landing-gear alone is unreliable: Status often reports gear already up at pad
-        release while ADC is still flying the Orbis/Coriolis slot (seen at Jameson).
+        Primary signal: center HUD banner "AUTO LAUNCH IN PROGRESS". While it is
+        visible, ADC is flying the undock — keep throttle at 0. When the banner
+        disappears, ADC has handed control back and it is safe to full-throttle /
+        boost out of mass lock.
 
-        Prefer journal leaving `in_undocking` (Music DockingComputer → NoTrack/Exploration
-        → ship status `in_space`), which is when ADC finishes. Also accept gear-down→up
-        if we observe that transition. Keep throttle at 0 the whole time.
+        Important: do NOT wait for MassLocked to clear while throttle is 0 — that
+        never happens next to the station; boost is what clears mass lock.
         """
         timeout = float(self.config.get('AutolaunchClearTimeout', 90.0))
-        min_delay = float(self.config.get('AutolaunchMinDelay', 8.0))
+        min_delay = float(self.config.get('AutolaunchMinDelay', 0.0) or 0.0)
         extra = float(self.config.get('AutolaunchClearExtraDelay', 3.0))
+        gone_needed = int(self.config.get('AutolaunchGoneHits', 2) or 2)
+        gone_needed = max(1, min(gone_needed, 6))
+        banner_grace = float(self.config.get('AutolaunchBannerGrace', 20.0) or 20.0)
 
         self.set_throttle_0()
         self.update_ap_status("Waiting for Auto Launch clear")
-        self.ap_ckb('log+vce', 'Waiting to clear station')
+        self.ap_ckb('log+vce', 'Waiting for Auto Launch to finish')
         start = time.time()
-        saw_gear_down = bool(self.status.get_flag(FlagsLandingGearDown))
         cleared = False
         clear_reason = ''
-
-        if saw_gear_down:
-            logger.info('Auto Launch: landing gear down — waiting for ADC clear')
-        else:
-            logger.info(
-                'Auto Launch: landing gear up at pad release — waiting for journal '
-                'in_space (ADC Music end), not treating gear as clear'
-            )
-
+        seen_banner = False
+        gone_streak = 0
         last_throttle_zero = start
-        while (time.time() - start) < timeout:
-            # Keep throttle parked without spamming SetSpeedZero every poll
+
+        logger.info(
+            'Auto Launch: waiting for HUD banner "AUTO LAUNCH IN PROGRESS" to clear'
+        )
+
+        deadline = start + timeout
+        while time.time() < deadline:
             if (time.time() - last_throttle_zero) >= 5.0:
                 self.set_throttle_0()
                 last_throttle_zero = time.time()
 
-            jn_status = self.jn.ship_state().get('status')
-            gear_down = bool(self.status.get_flag(FlagsLandingGearDown))
-            if gear_down:
-                saw_gear_down = True
+            visible = self.auto_launch_banner_visible()
+            if visible:
+                if not seen_banner:
+                    logger.info('Auto Launch: banner detected — ADC in control')
+                    self.ap_ckb('log', 'Auto Launch in progress…')
+                seen_banner = True
+                gone_streak = 0
+            else:
+                if seen_banner:
+                    gone_streak += 1
+                    if gone_streak >= gone_needed:
+                        cleared = True
+                        clear_reason = (
+                            f'AUTO LAUNCH banner gone ({gone_needed} consecutive misses)'
+                        )
+                        break
+                else:
+                    # Never saw banner — after grace, fall back to journal leave-undocking
+                    elapsed = time.time() - start
+                    jn_status = self.jn.ship_state().get('status')
+                    gear_down = bool(self.status.get_flag(FlagsLandingGearDown))
+                    if (
+                        elapsed >= banner_grace
+                        and jn_status in ('in_space', 'in_supercruise')
+                        and not gear_down
+                    ):
+                        cleared = True
+                        clear_reason = (
+                            f'banner never seen; journal {jn_status} after '
+                            f'{banner_grace:.0f}s grace'
+                        )
+                        break
 
-            # ADC finished: Music left DockingComputer → journal in_space
-            if jn_status in ('in_space', 'in_supercruise') and not gear_down:
-                cleared = True
-                clear_reason = f'journal {jn_status}'
-                break
-
-            # Observed gear-down during launch, now retracted (ADC clear)
-            if saw_gear_down and not gear_down and jn_status in (
-                'in_undocking', 'starting_undocking', 'in_space', 'in_supercruise', None
-            ):
-                # Require a real gear-down sighting mid-launch + brief settle so pad-release
-                # flicker cannot count as clear.
-                if (time.time() - start) >= 2.0:
-                    cleared = True
-                    clear_reason = 'landing gear retracted'
-                    break
-
-            sleep(0.5)
+            sleep(0.35)
 
         if cleared:
             logger.info(f'Auto Launch: clear of station ({clear_reason})')
+            self.ap_ckb('log+vce', 'Auto Launch complete — boosting clear')
         else:
             logger.warning(
-                f'Auto Launch: clear wait timed out after {timeout}s '
-                f'(jn={self.jn.ship_state().get("status")}, '
-                f'gear_down={self.status.get_flag(FlagsLandingGearDown)}); proceeding anyway'
+                f'Auto Launch: clear wait exhausted after {timeout}s '
+                f'(seen_banner={seen_banner}, '
+                f'jn={self.jn.ship_state().get("status")}); '
+                f'proceeding to boost anyway'
             )
+            self.ap_ckb('log', 'Auto Launch wait timed out — boosting anyway')
 
         elapsed = time.time() - start
         if elapsed < min_delay:
@@ -1677,7 +1886,7 @@ class EDAutopilot:
         if extra > 0:
             sleep(extra)
 
-        self.set_throttle_0()
+        # Leave throttle alone here — sc_engage() will set 100% and boost.
         logger.info('Auto Launch: ready to boost / engage supercruise')
 
     def dock(self):
@@ -1859,7 +2068,7 @@ class EDAutopilot:
                     self.ship_control.pitch_up_down(15)
                     self.ship_control.roll_clockwise_anticlockwise(90)
                 else:
-                    self.ap_ckb('log', 'Compass glare recovery: throttle 0 + debug.')
+                    self.ap_ckb('log', 'Compass glare recovery: throttle 0 + snapshot.')
                     self.set_throttle_0()
                     if self.debug_images:
                         try:
@@ -1870,6 +2079,8 @@ class EDAutopilot:
                             pass
                     self.ship_control.roll_clockwise_anticlockwise(90)
                     consecutive_misses = 0
+                    # Restore SCSpeed50 steering — do not leave plant on Speed0 curves
+                    self.set_throttle_50()
                 # Only count every other miss as a full NavAlignTries burn when escalating
                 if consecutive_misses > 0 and consecutive_misses % 2 == 1 and ii > 0:
                     # refund this try loosely by continuing without consuming extra logic
@@ -1877,6 +2088,8 @@ class EDAutopilot:
                 continue
 
             consecutive_misses = 0
+            if self.speed_demand in ('SCSpeed0', 'Speed0'):
+                self.set_throttle_50()
             logger.debug(f"Compass position: yaw: {str(off['yaw'])} pit: {str(off['pit'])}")
 
             # Reduce the closeness as we are using the target instead of compass
@@ -1918,46 +2131,57 @@ class EDAutopilot:
                     else:
                         break
 
-            # Reduce the closeness as we are using the target instead of compass
+            # Pitch + yaw: simultaneous coarse, then single-axis fine if one remains
             close = 3.0  # in degrees
+            compass_gain = max(0.35, min(1.0, float(getattr(self, 'align_command_gain', 0.55))))
+            # Coarse compass can use larger pulses than fine target align
+            compass_pulse = max(8.0, float(self.config.get('AlignMaxPulseDeg', 3.5) or 3.5) * 4.0)
 
             for i in range(20):
-                # Calc pitch time based on nav point location
                 if off is None:
                     self.ap_ckb('log', 'Unable to detect compass.')
                     continue
-                if abs(off['pit']) > close:
-                    # Clear the overlays before moving
-                    if self.debug_overlay:
-                        self.overlay.overlay_remove_rect('compass')
-                        self.overlay.overlay_remove_floating_text('compass')
-                        self.overlay.overlay_remove_floating_text('nav')
-                        self.overlay.overlay_remove_floating_text('nav_beh')
-                        self.overlay.overlay_remove_floating_text('compass_rpy')
-                        self.overlay.overlay_paint()
-
-                    off = self.ship_control.pitch_up_down(off['pit'], auto_tune=self.auto_tune_rpy, cur_deg=off['pit'])
-                else:
+                need_pit = abs(off['pit']) > close
+                need_yaw = abs(off['yaw']) > close
+                if not need_pit and not need_yaw:
                     break
 
-            for i in range(20):
-                # Calc yaw time based on nav point location
-                if off is None:
-                    self.ap_ckb('log', 'Unable to detect compass.')
-                    continue
-                if abs(off['yaw']) > close:
-                    # Clear the overlays before moving
-                    if self.debug_overlay:
-                        self.overlay.overlay_remove_rect('compass')
-                        self.overlay.overlay_remove_floating_text('compass')
-                        self.overlay.overlay_remove_floating_text('nav')
-                        self.overlay.overlay_remove_floating_text('nav_beh')
-                        self.overlay.overlay_remove_floating_text('compass_rpy')
-                        self.overlay.overlay_paint()
+                if self.debug_overlay:
+                    self.overlay.overlay_remove_rect('compass')
+                    self.overlay.overlay_remove_floating_text('compass')
+                    self.overlay.overlay_remove_floating_text('nav')
+                    self.overlay.overlay_remove_floating_text('nav_beh')
+                    self.overlay.overlay_remove_floating_text('compass_rpy')
+                    self.overlay.overlay_paint()
 
-                    off = self.ship_control.yaw_right_left(off['yaw'], auto_tune=self.auto_tune_rpy, cur_deg=off['yaw'])
+                def _compass_cmd(err: float) -> float:
+                    cmd = err * compass_gain
+                    cap = compass_pulse if abs(err) >= 15.0 else min(compass_pulse, max(3.0, abs(err) * 0.7))
+                    if abs(cmd) > cap:
+                        cmd = cap if cmd > 0 else -cap
+                    return cmd
+
+                # Simultaneous only for large coarse errors; near-center use one axis
+                # at a time so pitch/yaw don't couple and fight each other.
+                both_large = (
+                    need_pit and need_yaw
+                    and abs(off['pit']) >= 20.0
+                    and abs(off['yaw']) >= 20.0
+                )
+                if both_large:
+                    off = self.ship_control.pitch_yaw_simultaneous(
+                        _compass_cmd(off['pit']), _compass_cmd(off['yaw'])
+                    )
+                elif need_pit and (not need_yaw or abs(off['pit']) >= abs(off['yaw'])):
+                    cmd = _compass_cmd(off['pit'])
+                    off = self.ship_control.pitch_up_down(
+                        cmd, auto_tune=self.auto_tune_rpy, cur_deg=off['pit']
+                    )
                 else:
-                    break
+                    cmd = _compass_cmd(off['yaw'])
+                    off = self.ship_control.yaw_right_left(
+                        cmd, auto_tune=self.auto_tune_rpy, cur_deg=off['yaw']
+                    )
 
             sleep(.1)
             if off is not None:
@@ -2013,6 +2237,10 @@ class EDAutopilot:
                 self.set_throttle_50()
                 self.compass_align(scr_reg)  # Compass Align
 
+            elif align_res == ScTargetAlignReturn.Failed:
+                self.set_throttle_50()
+                self.compass_align(scr_reg)
+
             elif align_res == ScTargetAlignReturn.Found:
                 self.set_throttle_100()
                 return
@@ -2037,210 +2265,315 @@ class EDAutopilot:
         target_pit = target_align_pit_off
         target_yaw = 0.0
 
-        # Copy locally as we will change the values
-        target_align_outer_lim = self.target_align_outer_lim
-        target_align_inner_lim = self.target_align_inner_lim
+        # Base limits — never permanently widen from a single compass frame
+        base_outer = float(self.target_align_outer_lim)
+        base_inner = float(self.target_align_inner_lim)
+        base_pit_off = float(target_align_pit_off)
 
         off = None
         tar_off1: CompassTargetOffset | None = None
-        nav_off1 = None
-        tar_off2: CompassTargetOffset | None = None
-        nav_off2 = None
+
+        def _limits_for(raw_off: CompassTargetOffset) -> tuple[float, float, float]:
+            if raw_off.get('used_nav'):
+                return (
+                    base_outer * target_align_compass_mult,
+                    base_inner * target_align_compass_mult,
+                    base_pit_off * target_align_compass_mult,
+                )
+            return base_outer, base_inner, base_pit_off
+
+        def _apply_pit_bias(raw_off: CompassTargetOffset) -> CompassTargetOffset:
+            _, _, pit_off = _limits_for(raw_off)
+            o = raw_off.copy()
+            o['pit'] = o['pit'] - pit_off
+            return o
 
         # Try to get the target 5 times before quiting
         for i in range(5):
-            # Check Target and Compass
-            # nav_off1 = self.get_nav_offset(scr_reg)
             tar_off1 = self.get_compass_target_offset()
             if tar_off1:
-                # Target detected
-                off = tar_off1
-                # logger.debug(f"sc_target_align x: {str(off['x'])} y:{str(off['y'])}")
-                # Apply offset to keep target above center
-                off['pit'] = off['pit'] - target_align_pit_off
-                # elif nav_off1:
-                #     # Try to use the compass data if the target is not visible.
-                #     off = nav_off1
-                #     self.ap_ckb('log', 'Using Compass for Target Align')
-
-                # We are using compass align, increase the values as compass is much less accurate
-                if off['used_nav']:
-                    target_align_outer_lim = target_align_outer_lim * target_align_compass_mult
-                    target_align_inner_lim = target_align_inner_lim * target_align_compass_mult
-                    target_align_pit_off = target_align_pit_off * target_align_compass_mult
-
-                # Check if Target is now behind us
+                off = _apply_pit_bias(tar_off1)
                 if off['tar_behind']:
                     self.bump_telemetry('target_lost')
                     self.ap_ckb('log', 'Target is behind us')
                     return ScTargetAlignReturn.Lost
-
-                # Check if target occluded
                 if tar_off1['tar_occ']:
                     self.bump_telemetry('occluded')
                     self.occluded_reposition(scr_reg)
                     self.ap_ckb('log+vce', 'Target Align')
 
-            # check for SC Disengage
             if self._sc_disengage_active:
                 self.stop_sco_monitoring()
                 return ScTargetAlignReturn.Disengage
 
-            # Quit loop if we found Target or Compass
             if off:
                 break
 
-        # Target could not be found, return
-        if tar_off1 is None:
+        if tar_off1 is None or off is None:
             logger.debug("sc_target_align not finding target")
             self.bump_telemetry('target_lost')
             self.ap_ckb('log', 'Target Align failed - target not found')
             return ScTargetAlignReturn.Lost
 
-        align_gain = max(0.1, min(1.0, float(getattr(self, 'align_command_gain', 0.7))))
-        self_cal = bool(getattr(self, 'align_self_calibrate', True))
-        reverse_gain = 0.5
+        align_gain = max(0.1, min(1.0, float(getattr(self, 'align_command_gain', 0.55))))
+        self_cal = bool(getattr(self, 'align_self_calibrate', False))
+        reverse_gain = 0.35
+        max_pulse = float(self.config.get('AlignMaxPulseDeg', 3.5) or 3.5)
+        max_iters = int(self.config.get('AlignMaxIters', 24) or 24)
+        osc_limit = int(self.config.get('AlignOscillateFlips', 3) or 3)
+        max_pulse = max(0.75, max_pulse)
+        max_iters = max(6, min(max_iters, 60))
+        osc_limit = max(2, min(osc_limit, 8))
 
-        def _apply_pit_bias(raw_off: CompassTargetOffset) -> CompassTargetOffset:
-            o = raw_off.copy()
-            o['pit'] = o['pit'] - target_align_pit_off
-            return o
+        pit_flips = 0
+        yaw_flips = 0
+        prev_pit_sign = 0
+        prev_yaw_sign = 0
+        iter_n = 0
+        sticky_axis: str | None = None  # 'pit' | 'yaw' — finish one axis before switching
+        centered_hits = 0
+
+        def _cmd_deg(err: float, gain: float, pulse_cap: float) -> float:
+            """Proportional command with hard pulse cap — remeasure between small steps."""
+            cmd = err * gain
+            if abs(err) < 4.0:
+                pulse_cap = min(pulse_cap, max(0.75, abs(err) * 0.55))
+            if abs(cmd) > pulse_cap:
+                cmd = pulse_cap if cmd > 0 else -pulse_cap
+            return cmd
+
+        def _sign(v: float) -> int:
+            if v > 0.05:
+                return 1
+            if v < -0.05:
+                return -1
+            return 0
 
         def _handle_axis_overshoot(
             axis: str,
             before_err: float,
             after_off: CompassTargetOffset | None,
             commanded: float,
+            allow_learn: bool,
+            inner_lim: float,
         ) -> CompassTargetOffset | None:
-            """If sign flipped, learn rate into ship curve and reverse-correct."""
+            """If sign flipped: optional learn + small reverse nudge (never during oscillation)."""
             if after_off is None:
                 return None
             after_err = after_off['pit'] if axis == 'pit' else after_off['yaw']
-            # Overshoot: error crossed zero
             if not (before_err != 0.0 and after_err != 0.0 and (before_err > 0) != (after_err > 0)):
                 return after_off
-            if not self_cal:
-                return after_off
 
-            htime = float(getattr(self.ship_control, 'last_htime', 0.0) or 0.0)
-            act_ang = abs(before_err - after_err)
-            if htime > 1e-3 and act_ang > 0.05:
-                rate = act_ang / htime
-                logger.info(
-                    f"Align overshoot {axis}: before={before_err:.2f} after={after_err:.2f} "
-                    f"cmd={commanded:.2f} → rate={rate:.2f} deg/s"
-                )
-                self.ap_ckb('log', f"Align self-cal {axis}: {rate:.1f} deg/s (overshoot)")
+            if self_cal and allow_learn:
                 if axis == 'pit':
-                    self.ship_control.add_to_pitch_curve(act_ang, rate)
-                    self.ship_control.add_to_pitch_curve(abs(commanded), rate)
+                    htime = float(getattr(self.ship_control, 'last_htime_pit', 0.0) or 0.0)
                 else:
-                    self.ship_control.add_to_yaw_curve(act_ang, rate)
-                    self.ship_control.add_to_yaw_curve(abs(commanded), rate)
-                self.ship_control.persist_rpy_curves()
+                    htime = float(getattr(self.ship_control, 'last_htime_yaw', 0.0) or 0.0)
+                if htime <= 1e-3:
+                    htime = float(getattr(self.ship_control, 'last_htime', 0.0) or 0.0)
+                act_ang = abs(before_err - after_err)
+                if htime > 1e-3 and act_ang > 0.05:
+                    rate = self.ship_control._clamp_axis_rate(
+                        act_ang / htime, 'Pitch' if axis == 'pit' else 'Yaw'
+                    )
+                    logger.info(
+                        f"Align overshoot {axis}: before={before_err:.2f} after={after_err:.2f} "
+                        f"cmd={commanded:.2f} → rate={rate:.2f} deg/s"
+                    )
+                    if axis == 'pit':
+                        self.ship_control.add_to_pitch_curve(act_ang, rate)
+                        self.ship_control.add_to_pitch_curve(abs(commanded), rate)
+                    else:
+                        self.ship_control.add_to_yaw_curve(act_ang, rate)
+                        self.ship_control.add_to_yaw_curve(abs(commanded), rate)
+                    self.ship_control.persist_rpy_curves()
 
-            # Reverse-correct remaining error with reduced gain
-            if abs(after_err) > target_align_inner_lim:
-                rev = after_err * reverse_gain
+            if abs(after_err) > inner_lim and pit_flips < osc_limit and yaw_flips < osc_limit:
+                rev = _cmd_deg(after_err, reverse_gain, max_pulse * 0.5)
+                if abs(rev) < 0.2:
+                    return after_off
                 logger.debug(f"Align reverse-correct {axis}: {rev:.2f}")
                 if axis == 'pit':
-                    raw = self.ship_control.pitch_up_down(rev, auto_tune=False, cur_deg=after_err)
+                    self.ship_control.pitch_up_down(
+                        rev, auto_tune=False, cur_deg=after_err, sense=False
+                    )
                 else:
-                    raw = self.ship_control.yaw_right_left(rev, auto_tune=False, cur_deg=after_err)
-                if raw:
-                    return _apply_pit_bias(raw)
+                    self.ship_control.yaw_right_left(
+                        rev, auto_tune=False, cur_deg=after_err, sense=False
+                    )
+                rem = self.get_compass_target_offset()
+                if rem:
+                    return _apply_pit_bias(rem)
             return after_off
 
-        # We have Target or Compass. Are we close to Target?
-        while ((abs(off['yaw']) > target_align_outer_lim) or
-               (abs(off['pit']) > target_align_outer_lim)):
+        # Align until within band (2-frame confirm). Entry uses outer lim; after the
+        # first correction we tighten to inner lim (same hysteresis as before).
+        while True:
+            _, inner_lim, _ = _limits_for(off)
+            exit_lim = base_outer if iter_n == 0 else inner_lim
+            # Compass-only readings keep the widened exit tolerance
+            if off.get('used_nav'):
+                exit_lim = exit_lim * target_align_compass_mult if iter_n == 0 else inner_lim
 
-            target_align_outer_lim = target_align_inner_lim  # Keep aligning until we are within this lower range.
+            if abs(off['yaw']) <= exit_lim and abs(off['pit']) <= exit_lim:
+                centered_hits += 1
+                if centered_hits >= 2:
+                    return ScTargetAlignReturn.Found
+                sleep(0.12)
+                rem = self.get_compass_target_offset()
+                if rem is None:
+                    return ScTargetAlignReturn.Lost
+                if rem.get('tar_behind'):
+                    return ScTargetAlignReturn.Lost
+                off = _apply_pit_bias(rem)
+                continue
+            centered_hits = 0
 
-            # Clear the overlays before moving
+            # Don't steer while a cockpit panel/map has focus — sensing and keys fight the UI
+            if self.status.get_gui_focus() != GuiFocusNoFocus:
+                logger.debug('sc_target_align: GuiFocus not cockpit — pausing')
+                sleep(0.25)
+                if self._sc_disengage_active:
+                    self.stop_sco_monitoring()
+                    return ScTargetAlignReturn.Disengage
+                rem = self.get_compass_target_offset()
+                if rem is None:
+                    return ScTargetAlignReturn.Lost
+                off = _apply_pit_bias(rem)
+                continue
+
+            iter_n += 1
+            if iter_n > max_iters:
+                logger.warning(
+                    f"sc_target_align: max iters ({max_iters}) — not centered "
+                    f"pit={off['pit']:.2f} yaw={off['yaw']:.2f}"
+                )
+                self.ap_ckb('log', 'Target Align: failed to center (max steps)')
+                self.bump_telemetry('align_fail')
+                return ScTargetAlignReturn.Failed
+
             if self.debug_overlay:
                 self.overlay.overlay_remove_rect('compass')
                 self.overlay.overlay_remove_floating_text('compass')
                 self.overlay.overlay_remove_floating_text('nav')
                 self.overlay.overlay_remove_floating_text('nav_beh')
                 self.overlay.overlay_remove_floating_text('compass_rpy')
-
                 self.overlay.overlay_remove_rect('target')
                 self.overlay.overlay_remove_floating_text('target')
                 self.overlay.overlay_remove_floating_text('target_occ')
                 self.overlay.overlay_remove_floating_text('target_rpy')
                 self.overlay.overlay_paint()
 
+            ps = _sign(off['pit'])
+            ys = _sign(off['yaw'])
+            if prev_pit_sign and ps and ps != prev_pit_sign:
+                pit_flips += 1
+            elif ps == prev_pit_sign:
+                pit_flips = max(0, pit_flips - 1)
+            if prev_yaw_sign and ys and ys != prev_yaw_sign:
+                yaw_flips += 1
+            elif ys == prev_yaw_sign:
+                yaw_flips = max(0, yaw_flips - 1)
+            if ps:
+                prev_pit_sign = ps
+            if ys:
+                prev_yaw_sign = ys
+
+            step_gain = align_gain
+            step_pulse = max_pulse
+            oscillating = pit_flips >= osc_limit or yaw_flips >= osc_limit
+            if oscillating:
+                step_gain = max(0.2, align_gain * 0.4)
+                step_pulse = max(0.75, max_pulse * 0.4)
+                logger.info(
+                    f"Align oscillation (pit_flips={pit_flips} yaw_flips={yaw_flips}) — "
+                    f"damping gain={step_gain:.2f} pulse={step_pulse:.2f}"
+                )
+                self.ap_ckb('log', 'Target Align: damping overcorrection')
+                # Stay at 50% — throttle 0 changes the plant and adds more thrash
+                sleep(0.35)
+                if max(pit_flips, yaw_flips) >= osc_limit + 2:
+                    if abs(off['pit']) < inner_lim * 4 and abs(off['yaw']) < inner_lim * 4:
+                        self.ap_ckb('log', 'Target Align: breaking overcorrection loop (near enough)')
+                        return ScTargetAlignReturn.Found
+                    self.ap_ckb('log', 'Target Align: failed to center (oscillation)')
+                    self.bump_telemetry('align_fail')
+                    return ScTargetAlignReturn.Failed
+
+            need_pit = abs(off['pit']) > exit_lim
+            need_yaw = abs(off['yaw']) > exit_lim
+
+            # Axis stickiness: finish the active axis before switching (unless other is much worse)
+            if sticky_axis == 'pit' and need_pit and abs(off['yaw']) < abs(off['pit']) * 1.8:
+                do_pit = True
+            elif sticky_axis == 'yaw' and need_yaw and abs(off['pit']) < abs(off['yaw']) * 1.8:
+                do_pit = False
+            else:
+                do_pit = need_pit and (not need_yaw or abs(off['pit']) >= abs(off['yaw']))
+            if do_pit and need_pit:
+                sticky_axis = 'pit'
+            elif need_yaw:
+                sticky_axis = 'yaw'
+                do_pit = False
+            else:
+                sticky_axis = None
+                continue
+
             logger.debug(
-                f"sc_target_align before: pit: {off['pit']} yaw: {off['yaw']} "
-                f"(gain={align_gain:.2f} self_cal={self_cal})"
+                f"sc_target_align before: pit={off['pit']:.2f} yaw={off['yaw']:.2f} "
+                f"axis={sticky_axis} gain={step_gain:.2f} iter={iter_n}"
             )
 
-            # --- Pitch (gain-scaled), then remasure before yaw ---
-            if abs(off['pit']) > target_align_outer_lim:
-                before_pit = off['pit']
-                cmd_pit = before_pit * align_gain
-                pit_raw = self.ship_control.pitch_up_down(
-                    cmd_pit, auto_tune=self.auto_tune_rpy, cur_deg=before_pit
+            moved_axis = sticky_axis
+            before_err = off['pit'] if do_pit else off['yaw']
+            cmd = _cmd_deg(before_err, step_gain, step_pulse)
+            if do_pit:
+                self.ship_control.pitch_up_down(
+                    cmd,
+                    auto_tune=self.auto_tune_rpy and not oscillating,
+                    cur_deg=before_err,
+                    sense=False,
                 )
-                if pit_raw is None:
-                    logger.debug("sc_target_align lost target after pitch")
-                    self.bump_telemetry('target_lost')
-                    self.ap_ckb('log', 'Target Align failed - lost target.')
-                    return ScTargetAlignReturn.Lost
-                if pit_raw.get('tar_behind'):
-                    self.bump_telemetry('target_lost')
-                    self.ap_ckb('log', 'Target is behind us')
-                    return ScTargetAlignReturn.Lost
-                off = _apply_pit_bias(pit_raw)
-                off = _handle_axis_overshoot('pit', before_pit, off, cmd_pit) or off
-
-            # --- Yaw using post-pitch offset ---
-            if abs(off['yaw']) > target_align_outer_lim:
-                before_yaw = off['yaw']
-                cmd_yaw = before_yaw * align_gain
-                yaw_raw = self.ship_control.yaw_right_left(
-                    cmd_yaw, auto_tune=self.auto_tune_rpy, cur_deg=before_yaw
+            else:
+                self.ship_control.yaw_right_left(
+                    cmd,
+                    auto_tune=self.auto_tune_rpy and not oscillating,
+                    cur_deg=before_err,
+                    sense=False,
                 )
-                if yaw_raw is None:
-                    logger.debug("sc_target_align lost target after yaw")
-                    self.bump_telemetry('target_lost')
-                    self.ap_ckb('log', 'Target Align failed - lost target.')
-                    return ScTargetAlignReturn.Lost
-                if yaw_raw.get('tar_behind'):
-                    self.bump_telemetry('target_lost')
-                    self.ap_ckb('log', 'Target is behind us')
-                    return ScTargetAlignReturn.Lost
-                off = _apply_pit_bias(yaw_raw)
-                off = _handle_axis_overshoot('yaw', before_yaw, off, cmd_yaw) or off
 
-            # Final remasure for loop condition / occlusion
+            # Single remasure after the pulse (avoid double ML inference)
             tar_off2 = self.get_compass_target_offset()
             if tar_off2 is None:
                 logger.debug("sc_target_align lost target")
                 self.bump_telemetry('target_lost')
                 self.ap_ckb('log', 'Target Align failed - lost target.')
                 return ScTargetAlignReturn.Lost
-
-            off = _apply_pit_bias(tar_off2)
-            logger.debug(f"sc_target_align after: pit:{off['pit']} yaw: {off['yaw']} ")
             if tar_off2.get('tar_behind'):
                 self.bump_telemetry('target_lost')
                 self.ap_ckb('log', 'Target is behind us')
                 return ScTargetAlignReturn.Lost
 
-            tar_off1 = tar_off2.copy()
+            off = _apply_pit_bias(tar_off2)
+            off = _handle_axis_overshoot(
+                moved_axis, before_err, off, cmd, allow_learn=not oscillating, inner_lim=inner_lim
+            ) or off
 
             if tar_off2.get('tar_occ'):
                 self.bump_telemetry('occluded')
                 self.occluded_reposition(scr_reg)
                 self.ap_ckb('log+vce', 'Target Align')
+                sticky_axis = None
 
             if self._sc_disengage_active:
                 self.stop_sco_monitoring()
                 return ScTargetAlignReturn.Disengage
 
-        return ScTargetAlignReturn.Found
+            # Clear stickiness once that axis is inside the band
+            if sticky_axis == 'pit' and abs(off['pit']) <= inner_lim:
+                sticky_axis = None
+            elif sticky_axis == 'yaw' and abs(off['yaw']) <= inner_lim:
+                sticky_axis = None
 
     def occluded_reposition(self, scr_reg):
         """ Reposition when the target is occluded by a planet or other.
@@ -2622,7 +2955,17 @@ class EDAutopilot:
         self.ship_control.pitch_up_down(20)
         return True
 
-    def waypoint_undock_seq(self):
+    def waypoint_undock_seq(self, engage_sc: bool = True):
+        """Undock / leave pad.
+
+        When engage_sc=True (default): wait for Auto Launch clear (ADC), then boost into SC
+        as before — used when destination is already selected.
+
+        When engage_sc=False: undock and return immediately so the caller can select the
+        next destination while ADC flies the ship out. Caller must later call
+        _wait_autolaunch_clear() then sc_engage(). Fleet carriers and planet-surface
+        takeoffs always complete the full departure (no Auto Launch banner to wait on).
+        """
         self.update_ap_status("Executing Undocking/Launch")
 
         # Store current location (on planet or in space)
@@ -2631,6 +2974,10 @@ class EDAutopilot:
         fleet_carrier = self.jn.ship_state()['exp_station_type'] == StationType.FleetCarrier
         squadron_fleet_carrier = self.jn.ship_state()['exp_station_type'] == StationType.SquadronCarrier
         starport_outpost = not on_planet and not on_orbital_construction_site and not fleet_carrier and not squadron_fleet_carrier
+
+        # Carriers / surface takeoff have no ADC banner — always finish departure here
+        if fleet_carrier or squadron_fleet_carrier:
+            engage_sc = True
 
         # Leave starport or planetary port
         if not on_planet:
@@ -2649,6 +2996,15 @@ class EDAutopilot:
                 if not self._wait_undock_complete():
                     self.ap_ckb('log', 'Undock wait timed out; Status still reports docked.')
                     raise Exception('Undock failed (timeout waiting for FlagsDocked clear)')
+
+                # Starports/outposts/OC: optionally defer Auto Launch wait so dest can be selected
+                # while ADC is flying us out
+                if (starport_outpost or on_orbital_construction_site) and not engage_sc:
+                    self.set_throttle_0()
+                    self.update_ap_status("Undocked — Auto Launch in progress")
+                    self.ap_ckb('log', 'Undocked; selecting destination while Auto Launch runs')
+                    logger.info('Undock: deferred Auto Launch wait / SC engage for destination select')
+                    return
 
                 # Starports/outposts/OC: let ADC finish auto-launch before any boost
                 if starport_outpost or on_orbital_construction_site:
@@ -2699,16 +3055,29 @@ class EDAutopilot:
                 if not self._wait_undock_complete():
                     self.ap_ckb('log', 'Undock wait timed out; Status still reports docked.')
                     raise Exception('Undock failed (timeout waiting for FlagsDocked clear)')
+
+                if not engage_sc:
+                    # Defer Auto Launch wait so destination can be selected while ADC flies
+                    self.set_throttle_0()
+                    self.update_ap_status("Undocked — Auto Launch in progress")
+                    self.ap_ckb('log', 'Undocked; selecting destination while Auto Launch runs')
+                    logger.info('Undock (planet pad): deferred Auto Launch wait / SC engage')
+                    return
+
                 # Planetary ports also use ADC auto-launch out of the pad/slot
                 self._wait_autolaunch_clear()
                 self.update_ap_status("Undock Complete, accelerating")
 
             elif self.status.get_flag(FlagsLanded):
                 # We are on planet surface (not docked at planet landing pad)
-                # Hold UP for takeoff
+                # Hold UP for takeoff — always complete full departure
+                engage_sc = True
                 self.keys.send('UpThrustButton', hold=6)
                 self.keys.send('LandingGearToggle')
                 self.update_ap_status("Takeoff Complete, accelerating")
+
+            if not engage_sc:
+                return
 
             # Undocked or off the surface, so leave planet
             self.set_throttle_50()
@@ -2748,9 +3117,18 @@ class EDAutopilot:
             return True
 
         self.set_throttle_100()
+        engage_timeout = float(self.config.get('SupercruiseEngageTimeout', 90.0) or 90.0)
 
-        # While Mass Locked, keep boosting.
+        # While Mass Locked, keep boosting (bounded — never spin forever in the slot).
+        mass_start = time.time()
         while self.status.get_flag(FlagsFsdMassLocked):
+            if (time.time() - mass_start) >= engage_timeout:
+                logger.error(
+                    f'sc_engage: still MassLocked after {engage_timeout}s — aborting boost'
+                )
+                self.set_throttle_0()
+                self.ap_ckb('log+vce', 'Mass locked — cannot engage supercruise')
+                return False
             if boost:
                 self.keys.send('UseBoostJuice')
             sleep(1)
@@ -2762,7 +3140,17 @@ class EDAutopilot:
         self.start_sco_monitoring()
 
         # Wait for jump to supercruise, keep boosting.
+        jump_start = time.time()
         while not self.status.get_flag(FlagsFsdJump):
+            if (time.time() - jump_start) >= engage_timeout:
+                logger.error(
+                    f'sc_engage: FSD jump not started after {engage_timeout}s'
+                )
+                self.set_throttle_0()
+                self.ap_ckb('log+vce', 'Supercruise engage timed out')
+                return False
+            if self.status.get_flag(FlagsSupercruise):
+                break
             if boost:
                 self.keys.send('UseBoostJuice')
             sleep(1)
@@ -2828,6 +3216,19 @@ class EDAutopilot:
         if self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded):
             self.waypoint_undock_seq()
 
+        use_sca = bool(self.jn.ship_state().get('has_supercruise_assist'))
+        if use_sca:
+            # Arm game SCA if not already (OCR path usually did this; bookmarks may not).
+            # engage_supercruise_assist early-outs when already armed — do not re-open Nav
+            # on a locked '< NAME >' row (that opens Unlock and clears the destination).
+            if not self.nav_panel.engage_supercruise_assist(station_name, stop_for_list=True):
+                self.ap_ckb('log', "Could not select Supercruise Assist — using custom SC Assist")
+                use_sca = False
+            if use_sca:
+                self.ap_ckb('log', f" - Station: {station_name} (built-in Supercruise Assist)")
+                self.update_ap_status(f"SCA to Station: {station_name}")
+                return self.sc_assist_native(scr_reg, station_name)
+
         # Ensure we are in supercruise
         self.sc_engage(False)
 
@@ -2841,6 +3242,161 @@ class EDAutopilot:
             self.ap_ckb('log', f" - Could not target station: {station_name}")
             return False
 
+        return True
+
+    def sc_assist_native(self, scr_reg, station_name: str, do_docking: bool = True) -> bool:
+        """Travel to a station using the game's Supercruise Assist module.
+
+        Aligns first, engages SC at 50% so SCA can activate, then waits for arrival.
+        On interdiction: submit/boost/re-SC, re-select SCA from Nav, realign, continue waiting.
+        Falls back to custom sc_assist if compass/target is missing after arming SCA.
+        """
+        logger.debug("Entered sc_assist_native")
+        self.ship_control.goto_cockpit_view()
+        self.jn.ship_state()['interdicted'] = False
+        self._sc_disengage_active = False
+
+        # Already dropped next to target
+        in_sc = bool(self.status.get_flag(FlagsSupercruise))
+        mass_locked = bool(self.status.get_flag(FlagsFsdMassLocked))
+        if (
+            do_docking
+            and (not in_sc)
+            and (not self.status.get_flag(FlagsDocked))
+            and mass_locked
+            and self.jn.ship_state().get('status') == 'in_space'
+        ):
+            self.ap_ckb('log', 'Already at destination drop — starting docking procedure')
+            self.set_throttle_0()
+            self.dock()
+            self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
+            self.update_ap_status("Docking Complete")
+            self.log_trip_telemetry('sc_assist_native')
+            return True
+
+        # Align before supercruise / so SCA can enter the blue zone
+        sleep(1.5)  # compass settle after destination select
+        if not self.have_destination(scr_reg):
+            self.ap_ckb('log', "Native SCA: compass not found — falling back to custom SC Assist")
+            if not self.status.get_flag(FlagsSupercruise):
+                self.sc_engage(False)
+            if self.have_destination(scr_reg):
+                self.sc_assist(scr_reg, do_docking=do_docking)
+                return True
+            return False
+
+        self.set_throttle_50()
+        self.update_ap_status("Align for SCA")
+        self.compass_align(scr_reg)
+        self.ap_ckb('log+vce', 'Target Align')
+        self.sc_target_align(scr_reg)
+
+        if not self.status.get_flag(FlagsSupercruise):
+            self.sc_engage(False)
+        else:
+            self.start_sco_monitoring()
+            self.set_throttle_50()
+
+        # Give SCA a moment to latch (aligned + 50% throttle)
+        for _ in range(10):
+            if self.status.get_flag2(Flags2SupercruiseAssistActive):
+                break
+            sleep(0.3)
+        if self.status.get_flag2(Flags2SupercruiseAssistActive):
+            self.ap_ckb('log+vce', "Supercruise Assist active — waiting for arrival")
+        else:
+            self.ap_ckb('log', "Supercruise Assist flag not set yet — waiting (keep 50% throttle)")
+
+        self.update_ap_status(f"SCA wait: {station_name}")
+        arrived = False
+        align_failed = False
+
+        while True:
+            sleep(0.25)
+
+            if self._sc_disengage_active:
+                logger.info('sc_assist_native: disengage latched — dock handoff')
+                self.stop_sco_monitoring()
+                self.set_throttle_0()
+                arrived = True
+                break
+
+            if self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded):
+                arrived = True
+                break
+
+            if self.status.get_flag2(Flags2GlideMode):
+                logger.debug("sc_assist_native: gliding")
+                self.status.wait_for_flag2_off(Flags2GlideMode, 30)
+                arrived = True
+                break
+
+            if self.status.get_flag(FlagsSupercruise) or self.jn.ship_state()['status'] == 'in_supercruise':
+                # Interdiction only interrupts the wait
+                if self.interdiction_check():
+                    self.ap_ckb('log', "Re-arming Supercruise Assist after interdiction")
+                    self.nav_panel.clear_sca_armed()
+                    if not self.nav_panel.engage_supercruise_assist(station_name, stop_for_list=True):
+                        self.ap_ckb('log', "Could not re-select SCA — falling back to custom SC Assist")
+                        self.sc_assist(scr_reg, do_docking=do_docking)
+                        return True
+                    self.set_throttle_50()
+                    if self.have_destination(scr_reg):
+                        self.compass_align(scr_reg)
+                        self.sc_target_align(scr_reg)
+                    self.start_sco_monitoring()
+                    self.update_ap_status(f"SCA wait: {station_name}")
+                continue
+
+            # Left supercruise without disengage latch
+            if self.status.get_flag(FlagsFsdMassLocked) and self.jn.ship_state().get('status') == 'in_space':
+                arrived = True
+                break
+
+            logger.debug("sc_assist_native: left supercruise unexpectedly")
+            align_failed = True
+            break
+
+        try:
+            if arrived and do_docking and not align_failed:
+                sleep(4)
+                skip_docking = False
+                if not self.jn.ship_state()['has_adv_dock_comp'] and not self.jn.ship_state()['has_std_dock_comp']:
+                    self.ap_ckb('log', "Skipping docking. No Docking Computer fitted.")
+                    skip_docking = True
+
+                drop_type = self.jn.ship_state().get('SupercruiseDestinationDrop_type')
+                if drop_type is not None:
+                    if (str(drop_type).startswith("$USS_Type")
+                            or "-class Cropper" in str(drop_type)
+                            or "-class Hauler" in str(drop_type)
+                            or "-class Reformatory" in str(drop_type)
+                            or "-class Researcher" in str(drop_type)
+                            or "-class Surveyor" in str(drop_type)
+                            or "-class Traveller" in str(drop_type)
+                            or "-class Tanker" in str(drop_type)):
+                        self.ap_ckb('log', "Skipping docking. No docking privilege at MegaShips.")
+                        skip_docking = True
+
+                if not skip_docking and not self.status.get_flag(FlagsDocked):
+                    self.dock()
+                    self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
+                    self.update_ap_status("Docking Complete")
+                else:
+                    self.set_throttle_0()
+            elif align_failed:
+                self.vce.say("Exiting Supercruise, setting throttle to zero")
+                self.set_throttle_0()
+                self.ap_ckb('log', "Supercruise dropped, terminating native SCA wait")
+                return False
+            else:
+                self.set_throttle_0()
+        finally:
+            self._sc_disengage_active = False
+            self.stop_sco_monitoring()
+
+        self.log_trip_telemetry('sc_assist_native')
+        self.ap_ckb('log+vce', "Supercruise Assist complete")
         return True
 
     def fsd_assist(self, scr_reg) -> FSDAssistReturn:
@@ -2969,6 +3525,31 @@ class EDAutopilot:
             self.update_overlay()
             self.waypoint_undock_seq()
 
+        # Already dropped in normal space next to the target (e.g. waypoint retry after a
+        # successful drop that skipped dock). Do NOT sc_engage at 100% into the station.
+        in_sc = bool(self.status.get_flag(FlagsSupercruise))
+        mass_locked = bool(self.status.get_flag(FlagsFsdMassLocked))
+        if (
+            do_docking
+            and (not in_sc)
+            and (not self.status.get_flag(FlagsDocked))
+            and mass_locked
+            and self.jn.ship_state().get('status') == 'in_space'
+        ):
+            logger.info(
+                'sc_assist: already in normal space and MassLocked — '
+                'skipping SC engage, running dock()'
+            )
+            self.ap_ckb('log', 'Already at destination drop — starting docking procedure')
+            self.set_throttle_0()
+            self._sc_disengage_active = False
+            self.dock()
+            self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
+            self.update_ap_status("Docking Complete")
+            self.log_trip_telemetry('sc_assist')
+            self.ap_ckb('log+vce', "Supercruise Assist complete")
+            return
+
         # Ensure we are in supercruise
         self.sc_engage(False)
         self.jn.ship_state()['interdicted'] = False
@@ -2985,20 +3566,60 @@ class EDAutopilot:
         # Loop forever keeping tight align to target, until we get SC Disengage popup
         while True:
             sleep(0.05)
-            if (self.jn.ship_state()['status'] == 'in_supercruise' or self.status.get_flag(FlagsSupercruise) or
-                    self._sc_disengage_active):
+
+            # Disengage latch first — never keep aligning after a successful drop.
+            # (SCO thread used to clear this latch on SC exit, racing us into align_failed.)
+            if self._sc_disengage_active:
+                logger.info('sc_assist: disengage latched — dropping to dock handoff')
+                self.stop_sco_monitoring()
+                self.set_throttle_0()
+                break
+
+            if (self.jn.ship_state()['status'] == 'in_supercruise'
+                    or self.status.get_flag(FlagsSupercruise)):
+                # Pause if player opened a panel — don't fight UI with pitch/yaw
+                if self.status.get_gui_focus() != GuiFocusNoFocus:
+                    sleep(0.25)
+                    continue
+
                 # Align and stay on target. If false is returned, we have lost the target behind us.
                 # self.set_speed_50()
                 align_res = self.sc_target_align(scr_reg)
                 if align_res == ScTargetAlignReturn.Lost:
-                    # Continue ahead before aligning to prevent us circling the target
+                    # Coast while polling for reacquisition (not a blind fixed sleep)
                     coast = float(self.config.get('lost_coast_time', 10.0))
-                    sleep(coast)
+                    self.set_throttle_50()
+                    self.ap_ckb('log', 'Target lost — coasting and watching for reacquire')
+                    t0 = time.time()
+                    while (time.time() - t0) < coast:
+                        if self._sc_disengage_active:
+                            break
+                        if self.status.get_gui_focus() != GuiFocusNoFocus:
+                            sleep(0.2)
+                            continue
+                        if not (self.jn.ship_state()['status'] == 'in_supercruise'
+                                or self.status.get_flag(FlagsSupercruise)):
+                            break
+                        check = self.get_compass_target_offset()
+                        if check and not check.get('tar_behind'):
+                            self.ap_ckb('log', 'Target reacquired during coast')
+                            break
+                        sleep(0.2)
+                    if self._sc_disengage_active:
+                        break
                     self.set_throttle_50()
                     self.compass_align(scr_reg)  # Compass Align
 
+                elif align_res == ScTargetAlignReturn.Failed:
+                    # Could not center — brief settle then compass realign, don't pretend Found
+                    self.ap_ckb('log', 'Target Align failed — compass realign')
+                    self.set_throttle_50()
+                    sleep(0.5)
+                    self.compass_align(scr_reg)
+
                 elif align_res == ScTargetAlignReturn.Found:
-                    pass
+                    # Already centered — poll less aggressively than 50ms to cut ML thrash
+                    sleep(0.20)
 
                 elif align_res == ScTargetAlignReturn.Disengage:
                     break
@@ -3009,7 +3630,7 @@ class EDAutopilot:
                 self.status.wait_for_flag2_off(Flags2GlideMode, 30)
                 break
             else:
-                # if we dropped from SC, then we rammed into planet
+                # Dropped from SC without a disengage latch — treat as failure
                 logger.debug("No longer in supercruise")
                 align_failed = True
                 break
@@ -3021,49 +3642,44 @@ class EDAutopilot:
                 self.set_throttle_50()
                 self.compass_align(scr_reg)  # realign with station
 
-            # check for SC Disengage
-            # if self.sc_disengage_label_up(scr_reg):
-            #     if self.sc_disengage_ocr(scr_reg):
-            if self._sc_disengage_active:
-                # self.ap_ckb('log+vce', 'Disengage Supercruise')
-                # self.keys.send('HyperSuperCombination')
-                self.stop_sco_monitoring()
-                break
-
         # if no error, we must have gotten disengage
-        if not align_failed and do_docking:
-            sleep(4)  # wait for the journal to catch up
+        try:
+            if not align_failed and do_docking:
+                sleep(4)  # wait for the journal to catch up
 
-            # Check if this is a target we cannot dock at
-            skip_docking = False
-            if not self.jn.ship_state()['has_adv_dock_comp'] and not self.jn.ship_state()['has_std_dock_comp']:
-                self.ap_ckb('log', "Skipping docking. No Docking Computer fitted.")
-                skip_docking = True
-
-            if not self.jn.ship_state()['SupercruiseDestinationDrop_type'] is None:
-                if (self.jn.ship_state()['SupercruiseDestinationDrop_type'].startswith("$USS_Type")
-                        # Bulk Cruisers
-                        or "-class Cropper" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Hauler" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Reformatory" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Researcher" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Surveyor" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Traveller" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
-                        or "-class Tanker" in self.jn.ship_state()['SupercruiseDestinationDrop_type']):
-                    self.ap_ckb('log', "Skipping docking. No docking privilege at MegaShips.")
+                # Check if this is a target we cannot dock at
+                skip_docking = False
+                if not self.jn.ship_state()['has_adv_dock_comp'] and not self.jn.ship_state()['has_std_dock_comp']:
+                    self.ap_ckb('log', "Skipping docking. No Docking Computer fitted.")
                     skip_docking = True
 
-            if not skip_docking:
-                # go into docking sequence
-                self.dock()
-                self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
-                self.update_ap_status("Docking Complete")
+                if not self.jn.ship_state()['SupercruiseDestinationDrop_type'] is None:
+                    if (self.jn.ship_state()['SupercruiseDestinationDrop_type'].startswith("$USS_Type")
+                            # Bulk Cruisers
+                            or "-class Cropper" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Hauler" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Reformatory" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Researcher" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Surveyor" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Traveller" in self.jn.ship_state()['SupercruiseDestinationDrop_type']
+                            or "-class Tanker" in self.jn.ship_state()['SupercruiseDestinationDrop_type']):
+                        self.ap_ckb('log', "Skipping docking. No docking privilege at MegaShips.")
+                        skip_docking = True
+
+                if not skip_docking:
+                    # go into docking sequence
+                    self.dock()
+                    self.ap_ckb('log+vce', "Docking complete, refueled, repaired and re-armed")
+                    self.update_ap_status("Docking Complete")
+                else:
+                    self.set_throttle_0()
             else:
-                self.set_throttle_0()
-        else:
-            self.vce.say("Exiting Supercruise, setting throttle to zero")
-            self.set_throttle_0()  # make sure we don't continue to land
-            self.ap_ckb('log', "Supercruise dropped, terminating SC Assist")
+                self.vce.say("Exiting Supercruise, setting throttle to zero")
+                self.set_throttle_0()  # make sure we don't continue to land
+                self.ap_ckb('log', "Supercruise dropped, terminating SC Assist")
+        finally:
+            self._sc_disengage_active = False
+            self.stop_sco_monitoring()
 
         self.log_trip_telemetry('sc_assist')
         self.ap_ckb('log+vce', "Supercruise Assist complete")
@@ -3124,7 +3740,12 @@ class EDAutopilot:
                 return False
 
         if self._single_waypoint_station != "":
-            res = self.nav_panel.lock_destination(self._single_waypoint_station)
+            use_sca = bool(self.jn.ship_state().get('has_supercruise_assist'))
+            if use_sca:
+                self.ap_ckb('log', f"Nav Panel: selecting Supercruise Assist for {self._single_waypoint_station}")
+            res = self.nav_panel.target_station(
+                self._single_waypoint_station, use_supercruise_assist=use_sca
+            )
             if not res:
                return False
 
@@ -3209,6 +3830,41 @@ class EDAutopilot:
             if isinstance(wp, dict) and 'Completed' in wp:
                 wp['Completed'] = False
         self.waypoint.write_waypoints(data=None, filename=filepath)
+        # Resume mid-loop from Cargo.json (e.g. already holding outbound → start at sell WP)
+        self.waypoint.sync_trade_loop_from_cargo(filepath)
+        return True
+
+    def set_powerplay_reinforce_assist(self, enable=True):
+        """Run powerplay_reinforce.json waypoints (collect → deliver via Power Contact)."""
+        if not enable and self.powerplay_reinforce_assist_enabled:
+            if self.ap_thread is not None and self.ap_thread.is_alive():
+                self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
+        self.powerplay_reinforce_assist_enabled = enable
+
+    def ensure_powerplay_reinforce_waypoints(
+        self, filepath: str = './waypoints/powerplay_reinforce.json'
+    ) -> bool:
+        """Load powerplay_reinforce.json; resume deliver WP if cargo already holds R commodity."""
+        import os
+        if not os.path.exists(filepath):
+            self.ap_ckb(
+                'log',
+                f'Powerplay Reinforce Assist: missing {filepath}. '
+                'Apply a loop on the Powerplay tab first.',
+            )
+            return False
+        ok = self.waypoint.load_waypoint_file(filepath)
+        if not ok:
+            self.ap_ckb('log', f'Powerplay Reinforce Assist: failed to load {filepath}')
+            return False
+        self.config['WaypointFilepath'] = filepath
+        for key, wp in self.waypoint.waypoints.items():
+            if key == 'GlobalShoppingList':
+                continue
+            if isinstance(wp, dict) and 'Completed' in wp:
+                wp['Completed'] = False
+        self.waypoint.write_waypoints(data=None, filename=filepath)
+        self.waypoint.sync_trade_loop_from_cargo(filepath)
         return True
 
     def set_robigo_assist(self, enable=True):
@@ -3638,6 +4294,33 @@ class EDAutopilot:
                 self.stop_sco_monitoring()
                 self.trade_loop_assist_enabled = False
                 self.ap_ckb('trade_loop_stop')
+                self.update_overlay()
+
+            elif self.powerplay_reinforce_assist_enabled:
+                logger.debug("Running powerplay_reinforce_assist")
+                set_focus_elite_window()
+                self.update_overlay()
+                self.jump_cnt = 0
+                self.refuel_cnt = 0
+                self.total_dist_jumped = 0
+                self.total_jumps = 0
+                try:
+                    if not self.ensure_powerplay_reinforce_waypoints():
+                        raise EDAP_Interrupt
+                    self.update_ap_status("Powerplay Reinforce Assist")
+                    self.ap_ckb('log+vce', 'Powerplay Reinforce Assist start')
+                    self.waypoint_assist(self.keys, self.scrReg)
+                except EDAP_Interrupt:
+                    logger.debug("Caught stop exception (powerplay reinforce)")
+                    self.keys.release_all_keys()
+                except Exception as e:
+                    print("Trapped generic:" + str(e))
+                    logger.debug("Powerplay Reinforce Assist trapped generic:" + str(e))
+                    traceback.print_exc()
+
+                self.stop_sco_monitoring()
+                self.powerplay_reinforce_assist_enabled = False
+                self.ap_ckb('powerplay_reinforce_stop')
                 self.update_overlay()
 
             elif self.robigo_assist_enabled:

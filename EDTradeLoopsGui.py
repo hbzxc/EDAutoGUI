@@ -113,27 +113,33 @@ class TradeLoopsTab:
         self.status_var_label.pack(side='left', padx=6)
 
         # --- Results ---
-        tree_fr = ttk.LabelFrame(self.frame, text='Round-trip candidates (buy here → sell there → REPEAT)')
+        tree_fr = ttk.LabelFrame(
+            self.frame,
+            text='Round-trip candidates (A→B outbound + optional B→A return; ranked by combined profit)',
+        )
         tree_fr.grid(row=3, column=0, sticky='nsew', padx=8, pady=6)
         tree_fr.grid_columnconfigure(0, weight=1)
         tree_fr.grid_rowconfigure(0, weight=1)
 
-        cols = ('commodity', 'route', 'amount', 'profit_t', 'total', 'ly', 'ls', 'jumps', 'score')
+        cols = ('commodity', 'return', 'route', 'amount', 'profit_t', 'out', 'ret', 'combined', 'ly', 'ls', 'jumps', 'score')
         self.tree = ttk.Treeview(tree_fr, columns=cols, show='headings', selectmode='browse')
         headings = {
-            'commodity': ('Commodity', 140),
-            'route': ('A → B', 300),
-            'amount': ('Tons', 50),
-            'profit_t': ('Cr/t', 70),
-            'total': ('Profit', 90),
-            'ly': ('LY', 55),
-            'ls': ('Arr LS', 65),
-            'jumps': ('Jumps', 50),
-            'score': ('Score', 70),
+            'commodity': ('Out', 110),
+            'return': ('Return', 110),
+            'route': ('A → B', 260),
+            'amount': ('Tons', 48),
+            'profit_t': ('Out Cr/t', 70),
+            'out': ('Out Profit', 85),
+            'ret': ('Ret Profit', 85),
+            'combined': ('Combined', 90),
+            'ly': ('LY', 50),
+            'ls': ('Arr LS', 60),
+            'jumps': ('Jumps', 48),
+            'score': ('Score', 65),
         }
         for key, (title, width) in headings.items():
             self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, anchor=tk.W if key in ('commodity', 'route') else tk.E)
+            self.tree.column(key, width=width, anchor=tk.W if key in ('commodity', 'return', 'route') else tk.E)
         scroll = ttk.Scrollbar(tree_fr, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.grid(row=0, column=0, sticky='nsew')
@@ -237,10 +243,13 @@ class TradeLoopsTab:
         for i, loop in enumerate(self.loops):
             self.tree.insert('', 'end', iid=str(i), values=(
                 loop.commodity,
+                loop.return_commodity or '—',
                 f'{loop.buy_system} / {loop.buy_station} → {loop.sell_system} / {loop.sell_station}',
                 loop.amount,
                 f'{loop.profit_per_ton:,}',
                 f'{loop.total_profit:,}',
+                f'{loop.return_total_profit:,}' if loop.return_commodity else '—',
+                f'{loop.combined_profit:,}',
                 f'{loop.distance_ly:.1f}',
                 f'{loop.arrival_ls:.0f}',
                 loop.jumps_out,
@@ -249,7 +258,11 @@ class TradeLoopsTab:
         if result.error and not self.loops:
             self.status_var.set(result.error)
         else:
-            self.status_var.set(f'Found {len(self.loops)} loop(s).' + (f' ({result.error})' if result.error else ''))
+            with_ret = sum(1 for x in self.loops if x.return_commodity)
+            self.status_var.set(
+                f'Found {len(self.loops)} loop(s) ({with_ret} with return load).'
+                + (f' ({result.error})' if result.error else '')
+            )
         if self.loops:
             self.tree.selection_set('0')
             self.tree.focus('0')

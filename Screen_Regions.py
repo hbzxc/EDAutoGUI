@@ -356,6 +356,9 @@ def load_default_calib_data() -> dict[str, MyRegion]:
         "Screen_Regions.full_panel.subregion.disengage": {"rect": [0.42, 0.65, 0.60, 0.80],
                                                           "text": "The area above the radar where the disengage message appears.",
                                                           "readonly": False},
+        "Screen_Regions.full_panel.subregion.auto_launch": {"rect": [0.20, 0.38, 0.80, 0.58],
+                                                            "text": "Center HUD banner: AUTO LAUNCH IN PROGRESS (ADC undock).",
+                                                            "readonly": False},
         "Screen_Regions.full_panel.subregion.sco": {"rect": [0.42, 0.65, 0.60, 0.80],
                                                     "text": "The area above the radar where the supercruise overdrive active message appears.",
                                                     "readonly": False},
@@ -448,6 +451,18 @@ def load_default_calib_data() -> dict[str, MyRegion]:
             "rect": [0.1575, 0.252, 0.4075, 0.290],
             "text": "The first commodity name cell.",
             "readonly": False},
+        "EDStationServicesInShip.power_contact": {
+            "rect": [0.05, 0.08, 0.95, 0.92],
+            "text": "Power Contact full panel while docked.",
+            "readonly": False},
+        "EDStationServicesInShip.power_contact_title": {
+            "rect": [0.02, 0.04, 0.55, 0.18],
+            "text": "Power Contact header / title strip.",
+            "readonly": False},
+        "EDStationServicesInShip.power_contact_actions": {
+            "rect": [0.05, 0.20, 0.95, 0.85],
+            "text": "Power Contact actions / allocated resources list.",
+            "readonly": False},
 
         "EDFSS.full_panel": {
             "rect": [0.0, 0.0, 0.0, 0.0],
@@ -524,6 +539,9 @@ class Screen_Regions:
                            'filter': None}
         self.reg['disengage'] = {'rect': [0.42, 0.65, 0.60, 0.80], 'width': 1, 'height': 1,
                                  'filterCB': self.filter_by_color, 'filter': self.blue_sco_color_range}
+        # White/cyan center banner while Advanced Docking Computer flies the undock
+        self.reg['auto_launch'] = {'rect': [0.20, 0.38, 0.80, 0.58], 'width': 1, 'height': 1,
+                                   'filterCB': self.equalize, 'filter': None}
         self.reg['sco'] = {'rect': [0.42, 0.65, 0.60, 0.80], 'width': 1, 'height': 1, 'filterCB': self.filter_by_color,
                            'filter': self.blue_sco_color_range}
         self.reg['fss'] = {'rect': [0.5045, 0.7545, 0.532, 0.7955], 'width': 1, 'height': 1, 'filterCB': self.equalize,
@@ -535,17 +553,19 @@ class Screen_Regions:
         self.reg['nav_panel'] = {'rect': [0.25, 0.36, 0.60, 0.85], 'width': 1, 'height': 1, 'filterCB': self.equalize,
                                  'filter': None}
 
-        # The rect is top left x, y, and bottom right x, y in fraction of screen resolution
-        self.reg_pct = {'full_panel': {'rect': [0.0, 0.0, 0.0, 0.0]},
+        # The rect is top left x, y, and bottom right x, y in fraction of screen resolution.
+        # Prefer calibrated values; keep usable defaults so missing calibration never yields 0x0 grabs.
+        self.reg_pct = {'full_panel': {'rect': [0.0, 0.0, 1.0, 1.0]},
                         'radar': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'compass': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'target': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'sun': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'disengage': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'sco': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'fss': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'mission_dest': {'rect': [0.0, 0.0, 0.0, 0.0]},
-                        'missions': {'rect': [0.0, 0.0, 0.0, 0.0]},
+                        'compass': {'rect': [0.33, 0.6, 0.46, 1.0]},
+                        'target': {'rect': [0.2, 0.15, 0.8, 0.75]},
+                        'sun': {'rect': [0.30, 0.30, 0.70, 0.68]},
+                        'disengage': {'rect': [0.42, 0.65, 0.60, 0.80]},
+                        'auto_launch': {'rect': [0.20, 0.38, 0.80, 0.58]},
+                        'sco': {'rect': [0.42, 0.65, 0.60, 0.80]},
+                        'fss': {'rect': [0.5045, 0.7545, 0.532, 0.7955]},
+                        'mission_dest': {'rect': [0.46, 0.38, 0.65, 0.86]},
+                        'missions': {'rect': [0.50, 0.78, 0.65, 0.85]},
                         'nav_panel': {'rect': [0.25, 0.36, 0.60, 0.85]},  # For Robigo
                         }
 
@@ -554,8 +574,11 @@ class Screen_Regions:
 
         # convert rect from percent of screen into pixel location, calc the width/height of the area
         for i, key in enumerate(self.reg):
-            # Take the percentage values
+            # Take the percentage values; fall back to self.reg defaults if pct is still empty
             xx = self.reg_pct[key]['rect']
+            if not xx or (xx[2] - xx[0]) <= 0 or (xx[3] - xx[1]) <= 0:
+                xx = self.reg[key]['rect']
+                self.reg_pct[key]['rect'] = list(xx)
             # Convert to pixels
             self.reg[key]['rect'] = [int(xx[0] * screen.screen_width), int(xx[1] * screen.screen_height),
                                      int(xx[2] * screen.screen_width), int(xx[3] * screen.screen_height)]
@@ -576,8 +599,13 @@ class Screen_Regions:
 
     def capture_region_filtered(self, screen, region_name, inv_col=True):
         """ Grab screen region and call its filter routine.
-        Returns the filtered image. """
-        scr = screen.get_screen_region(self.reg[region_name]['rect'], inv_col)
+        Returns the filtered image, or None if the grab failed / region is empty. """
+        rect = self.reg[region_name]['rect']
+        if (rect[2] - rect[0]) <= 0 or (rect[3] - rect[1]) <= 0:
+            return None
+        scr = screen.get_screen_region(rect, inv_col)
+        if scr is None or getattr(scr, 'size', 0) == 0:
+            return None
         if self.reg[region_name]['filterCB'] is None:
             # return the screen region untouched in BGRA format.
             return scr

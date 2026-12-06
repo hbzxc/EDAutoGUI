@@ -71,22 +71,34 @@ These keys live in `configs/AP.json` (defaults are filled on load if missing):
 | `lost_coast_time` | 10.0 | Coast time after SC target lost before re-align |
 | `sun_dead_ahead_pct` | 5.0 | Sun brightness % that triggers pitch-up avoid |
 | `UndockWaitTimeout` | 120.0 | Seconds to wait for Status `FlagsDocked` clear after undock |
-| `AutolaunchClearTimeout` | 90.0 | Max seconds to wait for ADC clear (journal `in_space` / gear retract) before boosting |
-| `AutolaunchMinDelay` | 8.0 | Minimum seconds for the clear wait before boost |
+| `AutolaunchClearTimeout` | 90.0 | Max wait for HUD `AUTO LAUNCH IN PROGRESS` to disappear after undock |
+| `AutolaunchOcrSim` | 0.40 | OCR similarity for the Auto Launch center banner |
+| `AutolaunchGoneHits` | 2 | Consecutive OCR misses after seeing the banner = ADC done |
+| `AutolaunchBannerGrace` | 20.0 | If banner never seen, fall back to journal after this many seconds |
+| `AutolaunchMinDelay` | 0.0 | Optional minimum seconds before boost (banner OCR is primary) |
 | `AutolaunchClearExtraDelay` | 3.0 | Extra settle time after clear before throttle/boost |
+| `SupercruiseEngageTimeout` | 90.0 | Max seconds for MassLocked / FSD-jump boost loops in `sc_engage` |
 | `TradeJumpRange` | 0 | Spansh trade hop LY; 0 = use Loadout `MaxJumpRange` |
 | `TradeLoopDefaultJumpRange` | 30.0 | Fallback hop LY if Loadout range unknown |
 | `TradeLoopMinProfitPerTon` | 1000 | Min Spansh profit/ton to list a loop |
 | `TradeLoopMaxArrivalLs` | 0 | Max sell-station distance-to-arrival (LS); 0 = no limit |
 | `TradeLoopResultLimit` | 15 | Max trade loops shown |
 | `TradeLoopCommodityQueries` | 10 | Local buyables to query on Spansh sell search |
-| `TradeLoopParallelQueries` | 6 | Concurrent Spansh sell searches |
+| `TradeLoopParallelQueries` | 6 | Concurrent Spansh commodity searches |
 | `TradeLoopEnrichTradeRoute` | false | Also run slow Spansh `/trade/route` enrich |
+| `TradeLoopEnableReturnLeg` | true | Discover B→A return loads; rank by combined profit |
+| `TradeLoopReturnExportsPerDest` | 3 | Dest export commodities probed for return |
+| `TradeLoopReturnDestLimit` | 12 | Max destinations searched for return loads |
 | `TradeLoopAllowPlanetary` | false | Include planetary markets in Spansh search |
 | `TradeLoopAllowAsteroidBase` | false | Include asteroid bases (often hidden in Nav filters) |
 
 See [TradeLoops.md](TradeLoops.md) for the Trade Loops tab.
 | `target_align_outer_lim` | 1.0 | Outer SC target align tolerance (deg) |
 | `target_align_inner_lim` | 0.5 | Inner SC target align tolerance (deg) |
+| `AlignCommandGain` | 0.55 | Fraction of measured error commanded per fine-align step |
+| `AlignMaxPulseDeg` | 3.5 | Max degrees commanded per fine-align pulse (remeasure between) |
+| `AlignMaxIters` | 24 | Stop fine-align loop after this many steps (breaks thrash) |
+| `AlignOscillateFlips` | 3 | Sign flips before gain cut / settle / single-axis mode |
+| `AlignSelfCalibrate` | false | On overshoot, write RPY curve points (can contaminate rates) |
 
 Also see [Calibration.md](Calibration.md) for the debug overlay / failure-dump workflow.

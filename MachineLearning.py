@@ -3,7 +3,6 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 import cv2
-from ultralytics import YOLO
 from Screen_Regions import Quad
 
 """
@@ -34,6 +33,8 @@ class MachLearn:
     def __init__(self, ed_ap, cb):
         self.ap = ed_ap
         self.ap_ckb = cb
+        # Lazy-import ultralytics so cold start does not pay for YOLO unless used
+        from ultralytics import YOLO
 
         self.compass_ml_model = YOLO("Yolo26/compass-model/weights/best.pt")
         self.target_ml_model = YOLO("Yolo26/target-model/weights/best.pt")

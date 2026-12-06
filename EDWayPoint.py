@@ -211,6 +211,90 @@ class EDWayPoint:
         self.write_waypoints(data=None, filename='./waypoints/' + Path(self.filename).name)
         self.log_stats()
 
+    def sync_trade_loop_from_cargo(self, filepath: str | None = None) -> str | None:
+        """Mark earlier trade-loop WPs complete so Assist resumes where cargo implies.
+
+        Walks numbered station waypoints (skips GlobalShoppingList / REPEAT). Picks the
+        WP whose SellCommodities match the most tons currently in Cargo.json. Marks all
+        prior numbered WPs Completed=True so get_waypoint() starts there.
+
+        @return: Resume waypoint key, or None when cargo is empty / no sell match (WP1).
+        """
+        if not self.waypoints:
+            return None
+
+        filename = filepath or self.filename
+        if not filename:
+            filename = './waypoints/trade_loop.json'
+
+        self.cargo_parser.force_reread()
+
+        station_keys: list[str] = []
+        for key, wp in self.waypoints.items():
+            if key == 'GlobalShoppingList' or not isinstance(wp, dict):
+                continue
+            if str(wp.get('SystemName', '')).upper() == 'REPEAT':
+                continue
+            if wp.get('Skip'):
+                continue
+            station_keys.append(key)
+
+        if not station_keys:
+            return None
+
+        best_key: str | None = None
+        best_tons = 0
+        best_names: list[str] = []
+
+        for key in station_keys:
+            sell = self.waypoints[key].get('SellCommodities') or {}
+            if not sell:
+                continue
+            tons = 0
+            names: list[str] = []
+            for commodity in sell:
+                if str(commodity).upper() == 'ALL':
+                    for item in self.cargo_parser.get_items():
+                        count = int(item.get('Count') or 0)
+                        if count > 0:
+                            tons += count
+                            names.append(str(item.get('Name_Localised') or item.get('Name') or commodity))
+                    continue
+                count = self.cargo_parser.get_item_count(str(commodity))
+                if count > 0:
+                    tons += count
+                    names.append(str(commodity))
+            # Highest matching sell tons; tie → earliest WP (first seen)
+            if tons > best_tons:
+                best_tons = tons
+                best_key = key
+                best_names = names
+
+        if best_key is None or best_tons <= 0:
+            logger.info('Trade loop cargo sync: hold empty or no SellCommodities match; starting at first WP.')
+            return None
+
+        reached = False
+        for key in station_keys:
+            if key == best_key:
+                reached = True
+            if 'Completed' in self.waypoints[key]:
+                self.waypoints[key]['Completed'] = not reached
+
+        self.step = 0
+        self.write_waypoints(data=None, filename=filename)
+
+        station = self.waypoints[best_key].get('StationName') or ''
+        cargo_label = ', '.join(dict.fromkeys(best_names)) or 'cargo'
+        msg = (
+            f'Trade Loop Assist: cargo has {cargo_label} — '
+            f'resuming at WP{best_key}'
+            + (f' ({station})' if station else '')
+        )
+        self.ap_ckb('log', msg)
+        logger.info(msg)
+        return best_key
+
     def log_stats(self):
         calc1 = 1.5 ** self.stats_log['Colonisation']
         calc2 = 1.5 ** self.stats_log['Construction']
@@ -218,10 +302,20 @@ class EDWayPoint:
 
     def execute_trade(self, ap, dest_key) -> bool:
         """Run sell/buy at the current station. Returns False if the trade could not start."""
+        wp = self.waypoints[dest_key]
+        # Powerplay reinforcement (Power Contact) — not commodities market
+        commodity = (wp.get('PowerplayCommodity') or '').strip()
+        if wp.get('CollectPowerReinforcement'):
+            self.ap_ckb('log+vce', f'Power Contact: collect {commodity or "reinforcement"}')
+            return bool(ap.stn_svcs_in_ship.power_contact.collect_reinforcement(commodity))
+        if wp.get('DeliverPowerReinforcement'):
+            self.ap_ckb('log+vce', f'Power Contact: deliver {commodity or "reinforcement"}')
+            return bool(ap.stn_svcs_in_ship.power_contact.deliver_reinforcement(commodity))
+
         # Get trade commodities from waypoint
-        sell_commodities = self.waypoints[dest_key]['SellCommodities']
-        buy_commodities = self.waypoints[dest_key]['BuyCommodities']
-        fleetcarrier_transfer = self.waypoints[dest_key]['FleetCarrierTransfer']
+        sell_commodities = wp['SellCommodities']
+        buy_commodities = wp['BuyCommodities']
+        fleetcarrier_transfer = wp['FleetCarrierTransfer']
         global_buy_commodities = self.waypoints['GlobalShoppingList']['BuyCommodities']
 
         if len(sell_commodities) == 0 and len(buy_commodities) == 0 and len(global_buy_commodities) == 0:
@@ -311,88 +405,151 @@ class EDWayPoint:
 
             # --------- SELL ----------
             if len(sell_commodities) > 0:
-                # Select the SELL option
-                self.ap.stn_svcs_in_ship.commodities_market.select_sell(ap.keys)
+                self.cargo_parser.force_reread()
+                has_sellable = False
+                for key in sell_commodities:
+                    if str(key).upper() == 'ALL':
+                        has_sellable = any(int(item.get('Count') or 0) > 0 for item in self.cargo_parser.get_items())
+                        break
+                    if self.cargo_parser.get_item_count(str(key)) > 0:
+                        has_sellable = True
+                        break
 
-                for i, key in enumerate(sell_commodities):
-                    # Check if we have any of the item to sell
-                    self.cargo_parser.get_cargo_data()
-                    cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
+                if not has_sellable:
+                    logger.info('Execute trade: nothing listed to sell is in cargo; skipping Sell tab.')
+                else:
+                    # Select the SELL option
+                    self.ap.stn_svcs_in_ship.commodities_market.select_sell(ap.keys)
 
-                    # Check if we want to sell ALL commodities
-                    if key == "ALL":
-                        for cargo_item in self.cargo_parser.get_items():
-                            name = cargo_item.get('Name')
-                            name_loc = cargo_item.get('Name_Localised', name)
+                    for i, key in enumerate(sell_commodities):
+                        # Check if we have any of the item to sell
+                        self.cargo_parser.get_cargo_data()
+                        cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
 
-                            # Sell all we have of the commodity
-                            result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(ap.keys, name_loc, sell_commodities[key], self.cargo_parser)
+                        # Check if we want to sell ALL commodities
+                        if key == "ALL":
+                            for cargo_item in self.cargo_parser.get_items():
+                                name = cargo_item.get('Name')
+                                name_loc = cargo_item.get('Name_Localised', name)
 
-                            # If we sold any goods, wait for cargo parser file to update with cargo available to sell
-                            if qty > 0:
-                                self.cargo_parser.wait_for_file_change(cargo_parser_timestamp, 5)
+                                # Sell all we have of the commodity
+                                result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(ap.keys, name_loc, sell_commodities[key], self.cargo_parser)
 
-                                # Check if we have any of the item to sell
-                                self.cargo_parser.get_cargo_data()
-                                cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
-                    else:
-                        cargo_item = self.cargo_parser.get_item(key)
-                        if cargo_item is None:
-                            logger.info(f"Unable to sell {key}. None in cargo hold.")
-                            continue
+                                # If we sold any goods, wait for cargo parser file to update with cargo available to sell
+                                if qty > 0:
+                                    self.cargo_parser.wait_for_file_change(cargo_parser_timestamp, 5)
 
-                        # Sell the commodity
-                        result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(ap.keys, key, sell_commodities[key], self.cargo_parser)
+                                    # Check if we have any of the item to sell
+                                    self.cargo_parser.get_cargo_data()
+                                    cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
+                        else:
+                            cargo_item = self.cargo_parser.get_item(key)
+                            if cargo_item is None:
+                                logger.info(f"Unable to sell {key}. None in cargo hold.")
+                                continue
 
-                        # Update counts if necessary
-                        if qty > 0 and self.waypoints[dest_key]['UpdateCommodityCount']:
-                            sell_commodities[key] = sell_commodities[key] - qty
+                            # Sell the commodity
+                            result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(ap.keys, key, sell_commodities[key], self.cargo_parser)
 
-                # Save changes
-                self.write_waypoints(data=None, filename='./waypoints/' + Path(self.filename).name)
+                            # Update counts if necessary
+                            if qty > 0 and self.waypoints[dest_key]['UpdateCommodityCount']:
+                                sell_commodities[key] = sell_commodities[key] - qty
+
+                    # Save changes
+                    self.write_waypoints(data=None, filename='./waypoints/' + Path(self.filename).name)
 
             sleep(1)
 
             # --------- BUY ----------
             if len(buy_commodities) > 0 or len(global_buy_commodities) > 0:
-                # Select the BUY option
-                self.ap.stn_svcs_in_ship.commodities_market.select_buy(ap.keys)
+                curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
+                free_cargo = cargo_capacity - curr_cargo_qty
+                self.cargo_parser.force_reread()
 
-                # Go through buy commodities list
-                for i, key in enumerate(buy_commodities):
-                    # Check if we want to buy ALL commodities. Makes sense for buying from FCs.
-                    if key == "ALL":
-                        # Go through all buyable items
-                        buyable_items = self.market_parser.get_buyable_items()
-                        if buyable_items is not None:
-                            for ii, value in enumerate(buyable_items):
-                                name = value['Name_Localised']
+                # Skip buy UI when hold is full and we already carry the buy targets
+                skip_buy = False
+                if free_cargo == 0 and buy_commodities and not global_buy_commodities:
+                    already_held = True
+                    for key in buy_commodities:
+                        if str(key).upper() == 'ALL':
+                            already_held = False
+                            break
+                        if self.cargo_parser.get_item_count(str(key)) <= 0:
+                            already_held = False
+                            break
+                    if already_held:
+                        skip_buy = True
+                        logger.info(
+                            'Execute trade: no free cargo and buy targets already in hold; skipping Buy tab.'
+                        )
 
-                                # Buy the commodity
-                                curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
-                                cargo_timestamp = ap.status.current_data['timestamp']
+                if not skip_buy:
+                    # Select the BUY option
+                    self.ap.stn_svcs_in_ship.commodities_market.select_buy(ap.keys)
 
-                                free_cargo = cargo_capacity - curr_cargo_qty
-                                logger.info(f"Execute trade: Free cargo space: {free_cargo}")
+                    # Go through buy commodities list
+                    for i, key in enumerate(buy_commodities):
+                        # Check if we want to buy ALL commodities. Makes sense for buying from FCs.
+                        if key == "ALL":
+                            # Go through all buyable items
+                            buyable_items = self.market_parser.get_buyable_items()
+                            if buyable_items is not None:
+                                for ii, value in enumerate(buyable_items):
+                                    name = value['Name_Localised']
 
-                                if free_cargo == 0:
-                                    logger.info(f"Execute trade: No space for additional cargo")
-                                    break
+                                    # Buy the commodity
+                                    curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
+                                    cargo_timestamp = ap.status.current_data['timestamp']
 
-                                qty_to_buy = buy_commodities[key]
-                                logger.info(f"Execute trade: Shopping list requests {qty_to_buy} units of {key}")
+                                    free_cargo = cargo_capacity - curr_cargo_qty
+                                    logger.info(f"Execute trade: Free cargo space: {free_cargo}")
 
-                                # Attempt to buy the commodity
-                                result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(ap.keys, name, qty_to_buy, free_cargo)
-                                logger.info(f"Execute trade: Bought {qty} units of {name}")
+                                    if free_cargo == 0:
+                                        logger.info(f"Execute trade: No space for additional cargo")
+                                        break
 
-                                # If we bought any goods, wait for status file to update with
-                                # new cargo count for next commodity
-                                if qty > 0:
-                                    ap.status.wait_for_file_change(cargo_timestamp, 5)
+                                    qty_to_buy = buy_commodities[key]
+                                    logger.info(f"Execute trade: Shopping list requests {qty_to_buy} units of {key}")
 
-                    else:
-                        # Buy the commodity
+                                    # Attempt to buy the commodity
+                                    result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(ap.keys, name, qty_to_buy, free_cargo)
+                                    logger.info(f"Execute trade: Bought {qty} units of {name}")
+
+                                    # If we bought any goods, wait for status file to update with
+                                    # new cargo count for next commodity
+                                    if qty > 0:
+                                        ap.status.wait_for_file_change(cargo_timestamp, 5)
+
+                        else:
+                            # Buy the commodity
+                            curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
+                            cargo_timestamp = ap.status.current_data['timestamp']
+
+                            free_cargo = cargo_capacity - curr_cargo_qty
+                            logger.info(f"Execute trade: Free cargo space: {free_cargo}")
+
+                            if free_cargo == 0:
+                                logger.info(f"Execute trade: No space for additional cargo")
+                                break
+
+                            qty_to_buy = buy_commodities[key]
+                            logger.info(f"Execute trade: Shopping list requests {qty_to_buy} units of {key}")
+
+                            # Attempt to buy the commodity
+                            result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(ap.keys, key, qty_to_buy, free_cargo)
+                            logger.info(f"Execute trade: Bought {qty} units of {key}")
+
+                            # If we bought any goods, wait for status file to update with
+                            # new cargo count for next commodity
+                            if qty > 0:
+                                ap.status.wait_for_file_change(cargo_timestamp, 5)
+
+                            # Update counts if necessary
+                            if qty > 0 and self.waypoints[dest_key]['UpdateCommodityCount']:
+                                buy_commodities[key] = qty_to_buy - qty
+
+                    # Go through global buy commodities list
+                    for i, key in enumerate(global_buy_commodities):
                         curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
                         cargo_timestamp = ap.status.current_data['timestamp']
 
@@ -403,8 +560,8 @@ class EDWayPoint:
                             logger.info(f"Execute trade: No space for additional cargo")
                             break
 
-                        qty_to_buy = buy_commodities[key]
-                        logger.info(f"Execute trade: Shopping list requests {qty_to_buy} units of {key}")
+                        qty_to_buy = global_buy_commodities[key]
+                        logger.info(f"Execute trade: Global shopping list requests {qty_to_buy} units of {key}")
 
                         # Attempt to buy the commodity
                         result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(ap.keys, key, qty_to_buy, free_cargo)
@@ -416,39 +573,11 @@ class EDWayPoint:
                             ap.status.wait_for_file_change(cargo_timestamp, 5)
 
                         # Update counts if necessary
-                        if qty > 0 and self.waypoints[dest_key]['UpdateCommodityCount']:
-                            buy_commodities[key] = qty_to_buy - qty
+                        if qty > 0 and self.waypoints['GlobalShoppingList']['UpdateCommodityCount']:
+                            global_buy_commodities[key] = qty_to_buy - qty
 
-                # Go through global buy commodities list
-                for i, key in enumerate(global_buy_commodities):
-                    curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
-                    cargo_timestamp = ap.status.current_data['timestamp']
-
-                    free_cargo = cargo_capacity - curr_cargo_qty
-                    logger.info(f"Execute trade: Free cargo space: {free_cargo}")
-
-                    if free_cargo == 0:
-                        logger.info(f"Execute trade: No space for additional cargo")
-                        break
-
-                    qty_to_buy = global_buy_commodities[key]
-                    logger.info(f"Execute trade: Global shopping list requests {qty_to_buy} units of {key}")
-
-                    # Attempt to buy the commodity
-                    result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(ap.keys, key, qty_to_buy, free_cargo)
-                    logger.info(f"Execute trade: Bought {qty} units of {key}")
-
-                    # If we bought any goods, wait for status file to update with
-                    # new cargo count for next commodity
-                    if qty > 0:
-                        ap.status.wait_for_file_change(cargo_timestamp, 5)
-
-                    # Update counts if necessary
-                    if qty > 0 and self.waypoints['GlobalShoppingList']['UpdateCommodityCount']:
-                        global_buy_commodities[key] = qty_to_buy - qty
-
-                # Save changes
-                self.write_waypoints(data=None, filename='./waypoints/' + Path(self.filename).name)
+                    # Save changes
+                    self.write_waypoints(data=None, filename='./waypoints/' + Path(self.filename).name)
 
             sleep(1.5)  # give time to popdown
             # Go to ship view
@@ -530,6 +659,13 @@ class EDWayPoint:
                 if new_waypoint:
                     self.ap_ckb('log+vce', f"Already in target System.")
             else:
+                # Undock first so ADC Auto Launch flies us out while we select the route
+                deferred_autolaunch = False
+                if self.ap.status.get_flag(FlagsDocked) or self.ap.status.get_flag(FlagsLanded):
+                    self.ap.waypoint_undock_seq(engage_sc=False)
+                    # FC/surface full depart already engaged SC; only defer ADC banner wait
+                    deferred_autolaunch = not self.ap.status.get_flag(FlagsSupercruise)
+
                 # Check if the current nav route is to the target system
                 last_nav_route_sys = self.ap.nav_route.get_last_system().upper()
                 # Check we have a route and that we have a destination to a star (body 0).
@@ -553,6 +689,12 @@ class EDWayPoint:
                 # Select next target system
                 # TODO should this be in before every jump?
                 keys.send('TargetNextRouteSystem')
+
+                # After destination is set, wait for Auto Launch banner to clear before boost
+                if deferred_autolaunch:
+                    self.ap._wait_autolaunch_clear()
+                    self.ap.update_ap_status("Undock Complete, accelerating")
+                    self.ap.sc_engage(True)
 
                 # Jump to the destination system
                 self.ap_ckb('log+vce', f"Jumping to {next_wp_system}.")
@@ -613,6 +755,13 @@ class EDWayPoint:
                 # Check if we need to travel to a station, else we are done.
                 # This may be by 1) System bookmark, 2) Galaxy bookmark or 3) by Station Name text
                 if sys_bookmark or gal_bookmark or next_wp_station != "":
+                    # Undock first so ADC Auto Launch flies us out while we lock the station
+                    deferred_autolaunch = False
+                    if self.ap.status.get_flag(FlagsDocked) or self.ap.status.get_flag(FlagsLanded):
+                        self.ap.waypoint_undock_seq(engage_sc=False)
+                        # FC/surface full depart already engaged SC; only defer ADC banner wait
+                        deferred_autolaunch = not self.ap.status.get_flag(FlagsSupercruise)
+
                     # If waypoint file has a Station Name associated then attempt targeting it
                     self.ap_ckb('log+vce', f"Targeting Station: {next_wp_station}")
 
@@ -639,8 +788,11 @@ class EDWayPoint:
                             # Log fall back to OCR message.
                             self.ap.ap_ckb('log', f"No bookmark number configured for '{next_wp_station}'; defaulting "
                                                   f"to Nav Panel OCR to set station by name.")
-                        # Locate the station by name in the in-game Nav Panel (left HUD) and lock onto it.
-                        res = self.ap.nav_panel.lock_destination(next_wp_station)
+                        # Locate station in Nav Panel: built-in SCA if fitted, else Lock Destination.
+                        use_sca = bool(self.ap.jn.ship_state().get('has_supercruise_assist'))
+                        if use_sca:
+                            self.ap_ckb('log', f"Nav Panel: selecting Supercruise Assist for {next_wp_station}")
+                        res = self.ap.nav_panel.target_station(next_wp_station, use_supercruise_assist=use_sca)
                         if not res:
                             self.ap_ckb('log+vce', f"Unable to set Nav Panel OCR bookmark.")
                             _abort = True
@@ -651,6 +803,12 @@ class EDWayPoint:
                         self.ap_ckb('log+vce', "No bookmark or station name defined for this waypoint.")
                         _abort = True
                         break
+
+                    # After destination is set, wait for Auto Launch banner to clear before boost
+                    if deferred_autolaunch:
+                        self.ap._wait_autolaunch_clear()
+                        self.ap.update_ap_status("Undock Complete, accelerating")
+                        self.ap.sc_engage(True)
 
                     # Jump to the station by name
                     res = self.ap.supercruise_to_station(scr_reg, next_wp_station)

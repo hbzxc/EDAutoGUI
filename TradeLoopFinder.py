@@ -15,7 +15,7 @@ from SpanshClient import SpanshClient, SpanshError
 
 @dataclass
 class TradeLoop:
-    """Buy→sell round-trip candidate (return via REPEAT)."""
+    """Buy→sell round-trip candidate (optional return load; REPEAT for looping)."""
     commodity: str
     buy_system: str
     buy_station: str
@@ -34,13 +34,27 @@ class TradeLoop:
     sell_market_id: int | None = None
     source_updated_at: Any = None
     dest_updated_at: Any = None
+    # Outbound destination exports (from Spansh) — used for return-leg discovery
+    dest_exports: list[str] = field(default_factory=list)
+    # Return leg (buy at B, sell at A); optional
+    return_commodity: str = ''
+    return_buy_price: int = 0
+    return_sell_price: int = 0
+    return_amount: int = 0
+    return_profit_per_ton: int = 0
+    return_total_profit: int = 0
+    combined_profit: int = 0  # outbound + return totals
 
     @property
     def label(self) -> str:
+        ret = ''
+        if self.return_commodity:
+            ret = f' | return {self.return_commodity} +{self.return_total_profit:,}'
         return (
             f'{self.commodity}: {self.buy_system}/{self.buy_station} → '
             f'{self.sell_system}/{self.sell_station} '
-            f'({self.amount}t, {self.total_profit:,} cr, {self.jumps_out}j/'
+            f'({self.amount}t, out {self.total_profit:,} cr'
+            f'{ret}, combined {self.combined_profit:,}, {self.jumps_out}j/'
             f'{self.distance_ly:.1f}ly, {self.arrival_ls:.0f}ls)'
         )
 
@@ -54,6 +68,9 @@ class TradeLoopSearchResult:
 
 class TradeLoopFinder:
     """Find buy→sell loops from the current market via Spansh commodity sell search.
+
+    Optionally discovers a return load (buy at destination, sell at origin) and ranks
+    by combined round-trip profit.
 
     Note: Spansh `/trade/route` returns a single best route (not a candidate list).
     We therefore query `/commodity/sell` for each buyable commodity to list many options.
@@ -117,13 +134,33 @@ class TradeLoopFinder:
         parallel = int(self.ap.config.get('TradeLoopParallelQueries', 6) or 6)
         parallel = max(1, min(parallel, 10))
         enrich_route = bool(self.ap.config.get('TradeLoopEnrichTradeRoute', False))
-        sells_per_commodity = max(limit, 10)
+        enable_return = bool(self.ap.config.get('TradeLoopEnableReturnLeg', True))
+        return_exports = int(self.ap.config.get('TradeLoopReturnExportsPerDest', 3) or 3)
+        return_exports = max(1, min(return_exports, 6))
+        return_dest_cap = int(self.ap.config.get('TradeLoopReturnDestLimit', 12) or 12)
+        return_dest_cap = max(1, min(return_dest_cap, 25))
 
         # Local market — open commodities board first so Market.json is fresh
         report('Reading Market.json…')
         market = self.market_parser.force_reread()
         if market is None:
             out.error = 'Market.json missing — open the Commodities Market once, then Find Loops.'
+            return out
+
+        # Reject stale/wrong Market.json (must match journal origin)
+        mkt_stn = (market.get('StationName') or '').strip()
+        mkt_sys = (market.get('StarSystem') or '').strip()
+        if not self.market_parser._station_matches(market, stats.origin_station):
+            out.error = (
+                f'Market.json is for {mkt_stn or "?"} but you are at '
+                f'{stats.origin_station or "?"} — open Commodities at this station.'
+            )
+            return out
+        if stats.origin_system and mkt_sys and mkt_sys.upper() != stats.origin_system.upper():
+            out.error = (
+                f'Market.json is for system {mkt_sys} but journal says '
+                f'{stats.origin_system} — open Commodities at this station.'
+            )
             return out
 
         buyables = self.market_parser.get_buyable_items() or []
@@ -141,6 +178,9 @@ class TradeLoopFinder:
         if not buyables:
             out.error = 'No buyable commodities in Market.json (open the market and retry).'
             return out
+
+        # Origin import prices (what we can sell back for on the return leg)
+        origin_imports = self._origin_import_map(market)
 
         buy_system = stats.origin_system
         buy_station = stats.origin_station
@@ -190,7 +230,8 @@ class TradeLoopFinder:
                     errors.append(f'{name}: {err}')
                     logger.warning(f'TradeLoopFinder commodity_sell failed for {name}: {err}')
                     continue
-                for row in rows[:sells_per_commodity]:
+                # Filter all Spansh rows first — early truncate dropped valid farther sells
+                for row in rows:
                     loop = self._loop_from_sell_row(
                         row,
                         commodity=name,
@@ -260,6 +301,26 @@ class TradeLoopFinder:
             except Exception as e:
                 logger.debug(f'TradeLoopFinder optional trade_route enrich skipped: {e}')
 
+        # Ensure combined_profit baseline = outbound before return enrich
+        for loop in loops:
+            loop.combined_profit = int(loop.total_profit)
+            loop.score = self._score_loop(loop)
+
+        if enable_return and loops:
+            report('Discovering return-leg loads…')
+            self._enrich_return_legs(
+                loops,
+                cargo=cargo,
+                origin_system=buy_system,
+                origin_station=buy_station,
+                origin_imports=origin_imports,
+                min_profit=min_profit,
+                parallel=parallel,
+                return_exports=return_exports,
+                return_dest_cap=return_dest_cap,
+                progress=report,
+            )
+
         report('Scoring results…')
         loops.sort(key=lambda x: x.score, reverse=True)
         out.loops = loops[:limit]
@@ -272,8 +333,223 @@ class TradeLoopFinder:
                 + ').'
             )
         else:
-            logger.info(f'TradeLoopFinder found {len(out.loops)} loop(s) from {len(queries)} commodities')
+            with_ret = sum(1 for x in out.loops if x.return_commodity)
+            logger.info(
+                f'TradeLoopFinder found {len(out.loops)} loop(s) '
+                f'({with_ret} with return load) from {len(queries)} commodities'
+            )
         return out
+
+    @staticmethod
+    def _score_loop(loop: TradeLoop) -> float:
+        """Rank by combined round-trip profit per jump (out + back)."""
+        jumps_rt = max(int(loop.jumps_out) * 2, 1)
+        return float(loop.combined_profit) / float(jumps_rt)
+
+    def _origin_import_map(self, market: dict[str, Any]) -> dict[str, tuple[int, int]]:
+        """Map commodity → (sell_price at origin, demand) for return sales."""
+        out: dict[str, tuple[int, int]] = {}
+        for item in market.get('Items') or []:
+            name = item.get('Name_Localised') or ''
+            if not name:
+                continue
+            sell_price = int(item.get('SellPrice') or 0)
+            demand = int(item.get('Demand') or 0)
+            bracket = int(item.get('DemandBracket') or 0)
+            if sell_price <= 0:
+                continue
+            if demand <= 0 and bracket <= 0 and not item.get('Consumer'):
+                continue
+            out[name] = (sell_price, max(demand, 1))
+        return out
+
+    def _enrich_return_legs(
+        self,
+        loops: list[TradeLoop],
+        *,
+        cargo: int,
+        origin_system: str,
+        origin_station: str,
+        origin_imports: dict[str, tuple[int, int]],
+        min_profit: int,
+        parallel: int,
+        return_exports: int,
+        return_dest_cap: int,
+        progress: Callable[[str], None],
+    ) -> None:
+        """Find best return commodity per destination; fold into combined score."""
+        # Rank destinations by best outbound total so we spend API budget on good A→B legs
+        dest_best: dict[tuple[str, str], TradeLoop] = {}
+        for loop in loops:
+            key = (loop.sell_system, loop.sell_station)
+            prev = dest_best.get(key)
+            if prev is None or loop.total_profit > prev.total_profit:
+                dest_best[key] = loop
+
+        ranked_dests = sorted(
+            dest_best.values(),
+            key=lambda x: x.total_profit,
+            reverse=True,
+        )[:return_dest_cap]
+
+        # Build buy queries: destination × export commodities
+        buy_queries: list[tuple[str, str, str]] = []  # dest_sys, dest_stn, commodity
+        seen_q: set[tuple[str, str, str]] = set()
+        for loop in ranked_dests:
+            exports = list(loop.dest_exports or [])
+            # Prefer exports the origin will buy
+            preferred = [e for e in exports if e in origin_imports]
+            candidates = preferred or exports
+            # Also try top origin imports even if not listed as Spansh "export" tags
+            if not candidates and origin_imports:
+                candidates = [
+                    n for n, (_sp, dem) in sorted(
+                        origin_imports.items(),
+                        key=lambda kv: (kv[1][0], kv[1][1]),
+                        reverse=True,
+                    )[:return_exports]
+                ]
+            for commodity in candidates[:return_exports]:
+                q = (loop.sell_system, loop.sell_station, commodity)
+                if q in seen_q:
+                    continue
+                seen_q.add(q)
+                buy_queries.append(q)
+
+        if not buy_queries:
+            progress('No return-leg export candidates.')
+            return
+
+        def _buy_one(dest_sys: str, commodity: str) -> tuple[str, str, list[dict[str, Any]] | None, str]:
+            try:
+                return dest_sys, commodity, self.client.commodity_buy(dest_sys, commodity, cargo), ''
+            except SpanshError as e:
+                return dest_sys, commodity, None, str(e)
+            except Exception as e:
+                logger.exception(f'TradeLoopFinder commodity_buy unexpected for {commodity}@{dest_sys}')
+                return dest_sys, commodity, None, str(e)
+
+        # Best return offer per destination station
+        best_return: dict[tuple[str, str], dict[str, Any]] = {}
+        total_q = len(buy_queries)
+        done_q = 0
+
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            futures = {
+                pool.submit(_buy_one, dest_sys, commodity): (dest_sys, dest_stn, commodity)
+                for dest_sys, dest_stn, commodity in buy_queries
+            }
+            for fut in as_completed(futures):
+                dest_sys, dest_stn, commodity = futures[fut]
+                _sys, _c, rows, err = fut.result()
+                done_q += 1
+                if done_q == 1 or done_q == total_q or done_q % 4 == 0:
+                    progress(f'Return-leg buy search {done_q}/{total_q}…')
+                if err or not rows:
+                    continue
+
+                matched = None
+                for row in rows:
+                    if self._row_matches_station(row, dest_sys, dest_stn):
+                        matched = row
+                        break
+                if matched is None:
+                    continue
+
+                market_row = None
+                for m in matched.get('market') or []:
+                    if (m.get('commodity') or '').upper() == commodity.upper():
+                        market_row = m
+                        break
+                if market_row is None:
+                    continue
+
+                buy_price = int(market_row.get('buy_price') or 0)
+                supply = int(market_row.get('supply') or 0)
+                if buy_price <= 0 or supply <= 0:
+                    continue
+
+                # What origin pays for this commodity
+                if commodity in origin_imports:
+                    sell_price, demand = origin_imports[commodity]
+                else:
+                    # Fallback: Spansh sell search from dest looking for origin
+                    sell_price, demand = self._origin_sell_from_spansh(
+                        dest_sys, commodity, cargo, origin_system, origin_station
+                    )
+                    if sell_price <= 0:
+                        continue
+
+                profit_t = sell_price - buy_price
+                if profit_t < min_profit:
+                    continue
+
+                amount = min(cargo, supply)
+                if demand > 0:
+                    amount = min(amount, demand)
+                if amount <= 0:
+                    continue
+
+                total = profit_t * amount
+                dest_key = (dest_sys, dest_stn)
+                prev = best_return.get(dest_key)
+                if prev is None or total > prev['total']:
+                    best_return[dest_key] = {
+                        'commodity': commodity,
+                        'buy_price': buy_price,
+                        'sell_price': sell_price,
+                        'amount': amount,
+                        'profit_t': profit_t,
+                        'total': total,
+                    }
+
+        if not best_return:
+            progress('No profitable return loads found (outbound-only ranking).')
+            return
+
+        attached = 0
+        for loop in loops:
+            offer = best_return.get((loop.sell_system, loop.sell_station))
+            if not offer:
+                continue
+            loop.return_commodity = str(offer['commodity'])
+            loop.return_buy_price = int(offer['buy_price'])
+            loop.return_sell_price = int(offer['sell_price'])
+            loop.return_amount = int(offer['amount'])
+            loop.return_profit_per_ton = int(offer['profit_t'])
+            loop.return_total_profit = int(offer['total'])
+            loop.combined_profit = int(loop.total_profit) + int(loop.return_total_profit)
+            loop.score = self._score_loop(loop)
+            attached += 1
+
+        progress(f'Return loads attached to {attached} outbound loop(s).')
+
+    def _origin_sell_from_spansh(
+        self,
+        dest_system: str,
+        commodity: str,
+        cargo: int,
+        origin_system: str,
+        origin_station: str,
+    ) -> tuple[int, int]:
+        """Fallback sell price at origin via Spansh sell search from destination."""
+        try:
+            rows = self.client.commodity_sell(dest_system, commodity, cargo)
+        except Exception:
+            return 0, 0
+        for row in rows or []:
+            if not self._row_matches_station(row, origin_system, origin_station):
+                continue
+            for m in row.get('market') or []:
+                if (m.get('commodity') or '').upper() == commodity.upper():
+                    return int(m.get('sell_price') or 0), int(m.get('demand') or 0)
+        return 0, 0
+
+    @staticmethod
+    def _row_matches_station(row: dict[str, Any], system: str, station: str) -> bool:
+        rs = (row.get('system_name') or row.get('system') or '').strip().upper()
+        rn = (row.get('name') or row.get('station') or '').strip().upper()
+        return rs == (system or '').strip().upper() and rn == (station or '').strip().upper()
 
     @staticmethod
     def _is_player_owned(row: dict[str, Any]) -> bool:
@@ -332,8 +608,12 @@ class TradeLoopFinder:
         if ship_hop_ly > 0 and distance > 0:
             jumps_out = max(1, int((distance + ship_hop_ly - 0.01) // ship_hop_ly))
         total = profit_t * act_amount
-        score = total / max(jumps_out, 1)
-        return TradeLoop(
+        exports = []
+        for e in row.get('export_commodities') or []:
+            n = e.get('name') if isinstance(e, dict) else str(e)
+            if n:
+                exports.append(n)
+        loop = TradeLoop(
             commodity=commodity,
             buy_system=buy_system,
             buy_station=buy_station,
@@ -346,12 +626,16 @@ class TradeLoopFinder:
             total_profit=total,
             distance_ly=distance,
             jumps_out=jumps_out,
-            score=score,
+            score=0.0,
             arrival_ls=arrival_ls,
             buy_market_id=buy_market_id,
             sell_market_id=row.get('market_id'),
             dest_updated_at=row.get('market_updated_at'),
+            dest_exports=exports,
+            combined_profit=total,
         )
+        loop.score = self._score_loop(loop)
+        return loop
 
     @staticmethod
     def _parse_route_row_all(row: dict[str, Any], hop_ly: float) -> list[TradeLoop]:
@@ -390,7 +674,12 @@ class TradeLoopFinder:
             sell_price = int(dst_c.get('sell_price') or 0)
             if amount <= 0 or profit_t <= 0:
                 continue
-            out.append(TradeLoop(
+            exports = []
+            for e in dst.get('export_commodities') or []:
+                n = e.get('name') if isinstance(e, dict) else str(e)
+                if n:
+                    exports.append(n)
+            loop = TradeLoop(
                 commodity=name,
                 buy_system=buy_system,
                 buy_station=buy_station,
@@ -403,20 +692,47 @@ class TradeLoopFinder:
                 total_profit=total,
                 distance_ly=distance,
                 jumps_out=jumps_out,
-                score=total / max(jumps_out, 1),
+                score=float(total) / float(max(jumps_out * 2, 1)),
                 arrival_ls=arrival_ls,
                 buy_market_id=src.get('market_id'),
                 sell_market_id=dst.get('market_id'),
                 source_updated_at=src.get('market_updated_at'),
                 dest_updated_at=dst.get('market_updated_at'),
-            ))
+                dest_exports=exports,
+                combined_profit=total,
+            )
+            out.append(loop)
         return out
 
     def auto_select(self, loops: list[TradeLoop]) -> TradeLoop | None:
         return loops[0] if loops else None
 
     def export_waypoints(self, loop: TradeLoop, filepath: str = './waypoints/trade_loop.json') -> str:
-        """Write Buy → Sell → REPEAT waypoint JSON compatible with EDWayPoint."""
+        """Write Buy/Sell (optional return) → REPEAT waypoint JSON for EDWayPoint."""
+        # WP1 origin: sell return load (if any) then buy outbound
+        wp1_sell: dict[str, int] = {}
+        wp1_buy = {loop.commodity: int(loop.amount)}
+        wp1_comment = f'Buy {loop.commodity} @ {loop.buy_price} cr/t'
+        if loop.return_commodity:
+            wp1_sell = {loop.return_commodity: int(loop.return_amount)}
+            wp1_comment = (
+                f'Sell {loop.return_commodity} @ {loop.return_sell_price} cr/t; '
+                f'buy {loop.commodity} @ {loop.buy_price} cr/t'
+            )
+
+        # WP2 destination: sell outbound then buy return
+        wp2_sell = {loop.commodity: int(loop.amount)}
+        wp2_buy: dict[str, int] = {}
+        wp2_comment = f'Sell {loop.commodity} @ {loop.sell_price} cr/t (~{loop.total_profit:,} cr out)'
+        if loop.return_commodity:
+            wp2_buy = {loop.return_commodity: int(loop.return_amount)}
+            wp2_comment = (
+                f'Sell {loop.commodity} @ {loop.sell_price}; '
+                f'buy {loop.return_commodity} @ {loop.return_buy_price} '
+                f'(~{loop.combined_profit:,} cr round-trip)'
+            )
+
+        # Keep quantities stable across REPEAT (do not zero after first pass)
         data = {
             'GlobalShoppingList': {
                 'SystemName': '',
@@ -428,7 +744,7 @@ class TradeLoopFinder:
                 'SellCommodities': {},
                 'BuyCommodities': {},
                 'Comment': 'Trade loop generated by EDAutoGUI',
-                'UpdateCommodityCount': True,
+                'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': True,
                 'Completed': False,
@@ -440,10 +756,10 @@ class TradeLoopFinder:
                 'GalaxyBookmarkNumber': 0,
                 'SystemBookmarkType': 'Nav Panel OCR',
                 'SystemBookmarkNumber': 1,
-                'SellCommodities': {},
-                'BuyCommodities': {loop.commodity: int(loop.amount)},
-                'Comment': f'Buy {loop.commodity} @ {loop.buy_price} cr/t',
-                'UpdateCommodityCount': True,
+                'SellCommodities': wp1_sell,
+                'BuyCommodities': wp1_buy,
+                'Comment': wp1_comment,
+                'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': False,
                 'Completed': False,
@@ -455,10 +771,10 @@ class TradeLoopFinder:
                 'GalaxyBookmarkNumber': 0,
                 'SystemBookmarkType': 'Nav Panel OCR',
                 'SystemBookmarkNumber': 1,
-                'SellCommodities': {loop.commodity: 0},
-                'BuyCommodities': {},
-                'Comment': f'Sell {loop.commodity} @ {loop.sell_price} cr/t (~{loop.total_profit:,} cr)',
-                'UpdateCommodityCount': True,
+                'SellCommodities': wp2_sell,
+                'BuyCommodities': wp2_buy,
+                'Comment': wp2_comment,
+                'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': False,
                 'Completed': False,
@@ -472,8 +788,11 @@ class TradeLoopFinder:
                 'SystemBookmarkNumber': 0,
                 'SellCommodities': {},
                 'BuyCommodities': {},
-                'Comment': 'Round-trip loop',
-                'UpdateCommodityCount': True,
+                'Comment': (
+                    'Round-trip loop'
+                    + (f' (return {loop.return_commodity})' if loop.return_commodity else '')
+                ),
+                'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': False,
                 'Completed': False,

@@ -259,6 +259,8 @@ class EDJournal:
             'StationServices': None,
             'ConstructionDepotDetails': dict[str, any],
             'MarketID': 0,
+            'powerplay_power': '',  # Pledged Power name (Powerplay / Status events)
+            'powerplay_rank': 0,
         }
         self.ship_state()    # load up from file
         self.reset_items()
@@ -382,11 +384,17 @@ class EDJournal:
                 elif self.ship['status'] == 'starting_docking':
                     self.ship['status'] = 'in_docking'
 
-            elif log_event == "Music" and log['MusicTrack'] == "NoTrack" and self.ship['status'] == 'in_undocking':
-                self.ship['status'] = 'in_space'
-                
-                # for unodck from outpost
-            elif log_event == "Music" and log['MusicTrack'] == "Exploration" and self.ship['status'] == 'in_undocking':
+            elif (
+                log_event == "Music"
+                and self.ship['status'] == 'in_undocking'
+                and log.get('MusicTrack')
+                and log['MusicTrack'] != "DockingComputer"
+            ):
+                # Any track after DockingComputer means ADC finished (NoTrack,
+                # Exploration, Supercruise, Combat, etc. — not just two names).
+                logger.info(
+                    f"Undock Music left DockingComputer → {log['MusicTrack']!r}; in_space"
+                )
                 self.ship['status'] = 'in_space'
 
             elif log_event == 'Docked':
@@ -533,6 +541,23 @@ class EDJournal:
                                                          'ResourcesRequired': log['ResourcesRequired']}
                 # Process the construction depot details
                 self.process_construction_depot_details()
+
+            # Powerplay pledge / rank (PP2.0)
+            elif log_event in ('Powerplay', 'PowerplayJoin', 'PowerplayDefect'):
+                power = log.get('Power') or log.get('Powerplay') or ''
+                if power:
+                    self.ship['powerplay_power'] = str(power)
+                if 'Rank' in log:
+                    try:
+                        self.ship['powerplay_rank'] = int(log['Rank'])
+                    except (TypeError, ValueError):
+                        pass
+            elif log_event == 'PowerplayLeave':
+                self.ship['powerplay_power'] = ''
+                self.ship['powerplay_rank'] = 0
+            elif log_event == 'Status' and log.get('Power'):
+                # Rare: some Status snapshots include Power when pledged
+                self.ship['powerplay_power'] = str(log.get('Power') or self.ship.get('powerplay_power') or '')
 
         # exceptions
         except Exception as e:

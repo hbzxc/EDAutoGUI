@@ -1,0 +1,72 @@
+{
+    "GlobalShoppingList": {
+        "SystemName": "",
+        "StationName": "",
+        "GalaxyBookmarkType": "",
+        "GalaxyBookmarkNumber": 0,
+        "SystemBookmarkType": "",
+        "SystemBookmarkNumber": 0,
+        "SellCommodities": {},
+        "BuyCommodities": {},
+        "Comment": "Powerplay reinforcement loop (EDAutoGUI)",
+        "UpdateCommodityCount": false,
+        "FleetCarrierTransfer": false,
+        "Skip": true,
+        "Completed": false
+    },
+    "1": {
+        "SystemName": "Lembava",
+        "StationName": "Goldstein Port",
+        "GalaxyBookmarkType": "",
+        "GalaxyBookmarkNumber": 0,
+        "SystemBookmarkType": "Nav Panel OCR",
+        "SystemBookmarkNumber": 1,
+        "SellCommodities": {},
+        "BuyCommodities": {},
+        "CollectPowerReinforcement": true,
+        "DeliverPowerReinforcement": false,
+        "PowerplayCommodity": "Sirius Industrial Equipment",
+        "PowerplayPower": "Li Yong-Rui",
+        "Comment": "Collect Sirius Industrial Equipment @ Lembava (Stronghold)",
+        "UpdateCommodityCount": false,
+        "FleetCarrierTransfer": false,
+        "Skip": false,
+        "Completed": true
+    },
+    "2": {
+        "SystemName": "Piscium Sector DQ-Y b4",
+        "StationName": "Bobs Charcoal Grill",
+        "GalaxyBookmarkType": "",
+        "GalaxyBookmarkNumber": 0,
+        "SystemBookmarkType": "Nav Panel OCR",
+        "SystemBookmarkNumber": 1,
+        "SellCommodities": {
+            "Sirius Industrial Equipment": 999
+        },
+        "BuyCommodities": {},
+        "CollectPowerReinforcement": false,
+        "DeliverPowerReinforcement": true,
+        "PowerplayCommodity": "Sirius Industrial Equipment",
+        "PowerplayPower": "Li Yong-Rui",
+        "Comment": "Deliver Sirius Industrial Equipment @ Piscium Sector DQ-Y b4 (Exploited)",
+        "UpdateCommodityCount": false,
+        "FleetCarrierTransfer": false,
+        "Skip": false,
+        "Completed": false
+    },
+    "3": {
+        "SystemName": "REPEAT",
+        "StationName": "",
+        "GalaxyBookmarkType": "",
+        "GalaxyBookmarkNumber": 0,
+        "SystemBookmarkType": "",
+        "SystemBookmarkNumber": 0,
+        "SellCommodities": {},
+        "BuyCommodities": {},
+        "Comment": "Reinforce loop for Li Yong-Rui",
+        "UpdateCommodityCount": false,
+        "FleetCarrierTransfer": false,
+        "Skip": false,
+        "Completed": false
+    }
+}
