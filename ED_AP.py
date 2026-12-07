@@ -6,6 +6,7 @@ import traceback
 from math import atan, degrees, tan, radians
 import random
 from string import Formatter
+import time
 from time import perf_counter
 from tkinter import messagebox
 from typing import TypedDict
@@ -121,6 +122,14 @@ class EDAutopilot:
         self._sc_sco_active_loop_enable = False
         self.sc_sco_is_active = 0
         self._sc_sco_active_on_ls = 0
+        # Continuous interdiction watch (Status BeingInterdicted + journal Interdicted)
+        self._interdiction_monitor_thread = None
+        self._interdiction_monitor_enable = False
+        self._interdiction_lock = threading.Lock()
+        self._interdiction_handling = False
+        self._interdiction_needs_resume = False  # main loops should re-align after BG escape
+        # Only trust journal Interdicted after Status BeingInterdicted was seen this session
+        self._interdiction_pull_seen = False
         self._single_waypoint_station = None
         self._single_waypoint_system = None
         self._prev_star_system = None
@@ -387,7 +396,7 @@ class EDAutopilot:
             "Robigo_Single_Loop": False,  # True means only 1 loop will executed and then terminate the Robigo, will not perform mission processing
             "EnableRandomness": False,  # add some additional random sleep times to avoid AP detection (0-3sec at specific locations)
             "ActivateEliteEachKey": False,  # Activate Elite window before each key or group of keys
-            "OverlayTextEnable": False,  # Experimental at this stage
+            "OverlayTextEnable": True,  # Draw AP mode/status over the ED client window
             "OverlayTextYOffset": 400,  # offset down the screen to start place overlay text
             "OverlayTextXOffset": 50,  # offset left the screen to start place overlay text
             "OverlayTextFont": "Eurostyle",
@@ -650,32 +659,41 @@ class EDAutopilot:
                                            "30.0": seed_yaw,
                                            "60.0": seed_yaw}
 
+    def _current_ap_mode(self) -> str:
+        """Human-readable name of the assist currently enabled, or Offline."""
+        if self.fsd_assist_enabled:
+            return "FSD Route Assist"
+        if self.robigo_assist_enabled:
+            return "Robigo Assist"
+        if self.sc_assist_enabled:
+            return "SC Assist"
+        if self.waypoint_assist_enabled:
+            return "Waypoint Assist"
+        if self.trade_loop_assist_enabled:
+            return "Trade Loop Assist"
+        if self.powerplay_reinforce_assist_enabled:
+            return "Powerplay Reinforce Assist"
+        if self.single_waypoint_enabled:
+            return "Single Waypoint Assist"
+        if self.afk_combat_assist_enabled:
+            return "AFK Combat Assist"
+        if self.dss_assist_enabled:
+            return "DSS Assist"
+        if self.dock_assist_enabled:
+            return "Dock Assist"
+        if self.buy_commodities_assist_enabled:
+            return "Buy Commodities Test"
+        if self.sell_commodities_assist_enabled:
+            return "Sell Commodities Test"
+        return "Offline"
+
     def update_overlay(self):
         """ Draw the overlay data on the ED Window """
         if self.config['OverlayTextEnable']:
-            ap_mode = "Offline"
-            if self.fsd_assist_enabled:
-                ap_mode = "FSD Route Assist"
-            elif self.robigo_assist_enabled:
-                ap_mode = "Robigo Assist"
-            elif self.sc_assist_enabled:
-                ap_mode = "SC Assist"
-            elif self.waypoint_assist_enabled:
-                ap_mode = "Waypoint Assist"
-            elif self.trade_loop_assist_enabled:
-                ap_mode = "Trade Loop Assist"
-            elif self.powerplay_reinforce_assist_enabled:
-                ap_mode = "Powerplay Reinforce Assist"
-            elif self.afk_combat_assist_enabled:
-                ap_mode = "AFK Combat Assist"
-            elif self.dss_assist_enabled:
-                ap_mode = "DSS Assist"
-            elif self.dock_assist_enabled:
-                ap_mode = "Dock Assist"
-            elif self.buy_commodities_assist_enabled:
-                ap_mode = "Buy Commodities Test"
-            elif self.sell_commodities_assist_enabled:
-                ap_mode = "Sell Commodities Test"
+            ap_mode = self._current_ap_mode()
+            ap_status = self.ap_state
+            if getattr(self, '_interdiction_handling', False):
+                ap_status = "Escaping interdiction"
 
             ship_state = self.jn.ship_state()['status']
             if ship_state is None:
@@ -688,14 +706,16 @@ class EDAutopilot:
             location = self.jn.ship_state()['location']
             if location is None:
                 location = "<init>"
-            self.overlay.overlay_text('1', "AP MODE: "+ap_mode, 1, 1, (136, 53, 0), -1)
-            self.overlay.overlay_text('2', "AP STATUS: "+self.ap_state, 2, 1, (136, 53, 0), -1)
-            self.overlay.overlay_text('3', "SHIP STATUS: "+ship_state, 3, 1, (136, 53, 0), -1)
-            self.overlay.overlay_text('4', "CURRENT SYSTEM: "+location+", "+sclass, 4, 1, (136, 53, 0), -1)
-            self.overlay.overlay_text('5', "JUMPS: {} of {}".format(self.jump_cnt, self.total_jumps), 5, 1, (136, 53, 0), -1)
-            self.overlay.overlay_text('6', "ETA (to System): "+self._str_eta, 6, 1, (136, 53, 0), -1)
+            # Bright amber so mode/status stay readable on dark ED HUD
+            color = (255, 180, 40)
+            self.overlay.overlay_text('1', "AP MODE: "+ap_mode, 1, 1, color, -1)
+            self.overlay.overlay_text('2', "AP STATUS: "+ap_status, 2, 1, color, -1)
+            self.overlay.overlay_text('3', "SHIP STATUS: "+ship_state, 3, 1, color, -1)
+            self.overlay.overlay_text('4', "CURRENT SYSTEM: "+location+", "+sclass, 4, 1, color, -1)
+            self.overlay.overlay_text('5', "JUMPS: {} of {}".format(self.jump_cnt, self.total_jumps), 5, 1, color, -1)
+            self.overlay.overlay_text('6', "ETA (to System): "+self._str_eta, 6, 1, color, -1)
             if self.config["ElwScannerEnable"]:
-                self.overlay.overlay_text('7', "ELW SCANNER: "+self.fss_detected, 7, 1, (136, 53, 0), -1)
+                self.overlay.overlay_text('7', "ELW SCANNER: "+self.fss_detected, 7, 1, color, -1)
             self.overlay.overlay_paint()
 
     def update_ap_status(self, txt):
@@ -1004,40 +1024,131 @@ class EDAutopilot:
         else:
             return False
 
-    def interdiction_check(self) -> bool:
-        """ Checks if we are being interdicted. This can occur in SC and maybe in system jump by Thargoids
-        (needs to be verified). Returns False if not interdicted, True after interdiction is detected and we
-        get away. Use return result to determine the next action (continue, or do something else).
-        """
-        # Return if we are not being interdicted.
-        if not self.status.get_flag(FlagsBeingInterdicted):
+    def _interdiction_active(self) -> bool:
+        """True if Status or (latched) journal indicates an interdiction needing escape."""
+        if self.status.get_flag(FlagsDocked) or self.status.get_flag(FlagsLanded):
+            self.jn.ship_state()['interdicted'] = False
+            self._interdiction_pull_seen = False
             return False
 
-        # Interdiction detected.
-        self.vce.say("Danger. Interdiction detected.")
-        self.ap_ckb('log', 'Interdiction detected.')
+        # Primary: live Status flag during the pull
+        if self.status.get_flag(FlagsBeingInterdicted):
+            self._interdiction_pull_seen = True
+            return True
 
-        # Keep setting speed to zero to submit while in supercruise or system jump.
-        while self.status.get_flag(FlagsSupercruise) or self.status.get_flag2(Flags2FsdHyperdriveCharging):
-            self.set_throttle_0()  # Submit.
-            sleep(0.5)
+        # Secondary: journal after drop — only if we saw the Status pull this assist
+        if (
+            self._interdiction_pull_seen
+            and self.jn.ship_state().get('interdicted')
+            and not self.status.get_flag(FlagsSupercruise)
+        ):
+            return True
+        return False
 
-        # Set speed to 100%.
-        self.set_throttle_100()
+    def _run_interdiction_escape(self) -> bool:
+        """Submit → boost through cooldown → re-enter SC. Thread-safe via lock."""
+        with self._interdiction_lock:
+            if self._interdiction_handling:
+                return False
+            if not self._interdiction_active():
+                return False
+            self._interdiction_handling = True
 
-        # Wait for cooldown to start.
-        self.status.wait_for_flag_on(FlagsFsdCooldown)
+        try:
+            self.update_ap_status("Escaping interdiction")
+            self.vce.say("Danger. Interdiction detected.")
+            self.ap_ckb('log', 'Interdiction detected.')
+            logger.warning('Interdiction escape started')
 
-        # Boost while waiting for cooldown to complete.
-        while not self.status.wait_for_flag_off(FlagsFsdCooldown, timeout=1):
-            self.keys.send('UseBoostJuice')
+            # Submit while still in SC / FSD charging / actively being pulled
+            submit_deadline = time.time() + 45.0
+            while time.time() < submit_deadline:
+                in_pull = self.status.get_flag(FlagsBeingInterdicted)
+                in_sc = self.status.get_flag(FlagsSupercruise)
+                charging = self.status.get_flag2(Flags2FsdHyperdriveCharging)
+                # Classic path: keep submitting until we leave SC (drop completed)
+                if not in_sc and not charging and not in_pull:
+                    break
+                self.set_throttle_0()
+                sleep(0.35)
 
-        # Ensure we are in supercruise
-        self.sc_engage(True)
+            self.update_ap_status("Boosting through FSD cooldown")
+            self.set_throttle_100()
 
-        # Update journal flag.
-        self.jn.ship_state()['interdicted'] = False  # reset flag
-        return True
+            # Boost through FSD cooldown if present (don't burn 15s waiting if absent)
+            if self.status.get_flag(FlagsFsdCooldown) or self.status.wait_for_flag_on(
+                FlagsFsdCooldown, timeout=3
+            ):
+                cool_deadline = time.time() + 45.0
+                while time.time() < cool_deadline:
+                    if not self.status.get_flag(FlagsFsdCooldown):
+                        break
+                    self.keys.send('UseBoostJuice')
+                    sleep(0.4)
+
+            if not self.status.get_flag(FlagsSupercruise):
+                self.update_ap_status("Re-entering supercruise")
+                if not self.sc_engage(True):
+                    logger.warning('Interdiction escape: sc_engage failed')
+                    self.ap_ckb('log', 'Interdiction: could not re-enter supercruise.')
+                    # Still clear latch so we don't spin forever; caller may retry
+                    self.jn.ship_state()['interdicted'] = False
+                    self._interdiction_pull_seen = False
+                    self.update_ap_status("Interdiction escape failed")
+                    return False
+
+            self.jn.ship_state()['interdicted'] = False
+            self._interdiction_pull_seen = False
+            self._interdiction_needs_resume = True
+            self.update_ap_status("Resuming after interdiction")
+            self.ap_ckb('log', 'Interdiction cleared — resume flight.')
+            logger.info('Interdiction escape complete')
+            return True
+        except Exception:
+            logger.exception('Interdiction escape failed')
+            self.ap_ckb('log', 'Interdiction escape failed — check ship state.')
+            self.update_ap_status("Interdiction escape failed")
+            return False
+        finally:
+            with self._interdiction_lock:
+                self._interdiction_handling = False
+
+    def interdiction_check(self) -> bool:
+        """Detect/handle interdiction. True if escape ran (or BG monitor already did).
+
+        Call from flight loops so callers can re-align / restore throttle after True.
+        A background monitor also runs this while assists are active.
+        """
+        # If background escape is mid-flight, wait so we don't fight the keyboard
+        waited = False
+        while True:
+            with self._interdiction_lock:
+                busy = self._interdiction_handling
+            if not busy:
+                break
+            waited = True
+            sleep(0.1)
+
+        if self._run_interdiction_escape():
+            self._interdiction_needs_resume = False
+            return True
+        if waited or self._interdiction_needs_resume:
+            self._interdiction_needs_resume = False
+            return True
+        return False
+
+    def sleep_check_interdiction(self, seconds: float, interval: float = 0.25) -> bool:
+        """Sleep in slices while polling interdiction. Returns True if escape ran."""
+        end = time.time() + max(0.0, float(seconds))
+        handled = False
+        while time.time() < end:
+            if self.interdiction_check():
+                handled = True
+            remaining = end - time.time()
+            if remaining <= 0:
+                break
+            sleep(min(interval, remaining))
+        return handled
 
     @staticmethod
     def _best_ml_match(matches, class_name: str, min_conf: float = 0.0):
@@ -1654,6 +1765,45 @@ class EDAutopilot:
         self._sc_sco_active_loop_enable = False
         self._disengage_ocr_hits = 0
         self._disengage_ocr_last_hit_time = 0.0
+
+    def start_interdiction_monitoring(self):
+        """Background watch for Being Interdicted / journal Interdicted during assists."""
+        self._interdiction_monitor_enable = True
+        self._interdiction_pull_seen = False
+        # Ignore stale journal Interdicted from earlier in the log session
+        try:
+            self.jn.ship_state()['interdicted'] = False
+        except Exception:
+            pass
+        if (
+            self._interdiction_monitor_thread is None
+            or not self._interdiction_monitor_thread.is_alive()
+        ):
+            self._interdiction_monitor_thread = threading.Thread(
+                target=self._interdiction_monitor_loop,
+                daemon=True,
+                name='interdiction-monitor',
+            )
+            self._interdiction_monitor_thread.start()
+            logger.debug('Interdiction monitor started')
+
+    def stop_interdiction_monitoring(self):
+        """Stop background interdiction watch."""
+        self._interdiction_monitor_enable = False
+
+    def _interdiction_monitor_loop(self):
+        """Poll Status/journal and run escape without waiting for a specific flight loop."""
+        while self._interdiction_monitor_enable:
+            try:
+                if self._interdiction_active() and not self._interdiction_handling:
+                    if self._run_interdiction_escape():
+                        # Leave needs_resume set so the next interdiction_check() in
+                        # the active assist loop can re-align / restore throttle.
+                        self.ap_ckb('log', 'Interdiction handled by background monitor')
+            except Exception:
+                logger.exception('Interdiction monitor error')
+            sleep(0.25)
+        logger.debug('Interdiction monitor stopped')
 
     def _sc_sco_active_loop(self):
         """ A loop to determine is Supercruise Overcharge is active.
@@ -2685,15 +2835,17 @@ class EDAutopilot:
         if self.config["EnableRandomness"]:
             pause_time = pause_time+random.randint(0, 3)
         # need time to get away from the Sun so heat will dissipate before we use FSD
-        sleep(pause_time)
+        if self.sleep_check_interdiction(pause_time):
+            self.set_throttle_100()
 
         if self.config["ElwScannerEnable"]:
             self.fss_detect_elw(scr_reg)
             if self.config["EnableRandomness"]:
-                sleep(random.randint(0, 3))
-            sleep(3)
+                self.sleep_check_interdiction(random.randint(0, 3))
+            self.sleep_check_interdiction(3)
         else:
-            sleep(5)  # since not doing FSS, need to give a little more time to get away from Sun, for heat
+            # since not doing FSS, need to give a little more time to get away from Sun, for heat
+            self.sleep_check_interdiction(5)
 
         self.vce.say("Maneuvering")
 
@@ -2727,28 +2879,57 @@ class EDAutopilot:
             # Initiate FSD Jump
             self.keys.send('HyperSuperCombination')
 
+            # Charge / jump waits are long — poll interdiction while waiting
+            if self.interdiction_check():
+                self.mnvr_to_target(scr_reg)
+                continue
+
             res = self.status.wait_for_flag_on(FlagsFsdCharging, 5)
             if not res:
                 logger.error('FSD failed to charge.')
+                if self.interdiction_check():
+                    self.mnvr_to_target(scr_reg)
                 continue
 
-            res = self.status.wait_for_flag_on(FlagsFsdJump, 30)
-            if not res:
+            # Up to ~30s charging — slice with interdiction polls
+            jump_started = False
+            charge_end = time.time() + 30.0
+            while time.time() < charge_end:
+                if self.interdiction_check():
+                    self.mnvr_to_target(scr_reg)
+                    break
+                if self.status.get_flag(FlagsFsdJump):
+                    jump_started = True
+                    break
+                sleep(0.25)
+            else:
+                jump_started = self.status.get_flag(FlagsFsdJump)
+
+            if not jump_started:
                 logger.warning('FSD failure to start jump timeout.')
                 self.mnvr_to_target(scr_reg)  # attempt realign to target
                 continue
 
             logger.debug('jump= in jump')
-            # Wait for jump to complete. Should never err
-            res = self.status.wait_for_flag_off(FlagsFsdJump, 360)
-            if not res:
+            # Wait for jump to complete (long) — keep watching interdiction on drop
+            jump_done = False
+            jump_end = time.time() + 360.0
+            while time.time() < jump_end:
+                if not self.status.get_flag(FlagsFsdJump):
+                    jump_done = True
+                    break
+                # Being Interdicted mid-hyperspace is rare; still poll
+                if self.status.get_flag(FlagsBeingInterdicted):
+                    self.interdiction_check()
+                sleep(0.5)
+            if not jump_done:
                 logger.error('FSD failure to complete jump timeout.')
                 continue
 
             logger.debug('jump= speed 0')
             self.jump_cnt = self.jump_cnt+1
             self.set_throttle_0(repeat=3)  # Let's be triply sure that we set speed to 0% :)
-            sleep(1)  # wait 1 sec after jump to allow graphics to stablize and accept inputs
+            self.sleep_check_interdiction(1.0)  # stabilize + catch post-drop interdict
             logger.debug('jump=complete')
 
             # Start SCO monitoring ready when we drop back to SC.
@@ -3448,10 +3629,16 @@ class EDAutopilot:
         while self.jn.ship_state()['target']:
             self.update_overlay()
 
+            # Background monitor may have escaped — re-align before next jump
+            if self.interdiction_check():
+                self.set_throttle_50()
+
             if self.jn.ship_state()['status'] == 'in_space' or self.jn.ship_state()['status'] == 'in_supercruise':
                 self.update_ap_status("Align")
 
                 self.mnvr_to_target(scr_reg)
+                if self.interdiction_check():
+                    continue
 
                 self.update_ap_status("Jump")
 
@@ -3807,18 +3994,21 @@ class EDAutopilot:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.fsd_assist_enabled = enable
+        self.update_overlay()
 
     def set_sc_assist(self, enable=True):
         if not enable and self.sc_assist_enabled:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.sc_assist_enabled = enable
+        self.update_overlay()
 
     def set_waypoint_assist(self, enable=True):
         if not enable and self.waypoint_assist_enabled:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.waypoint_assist_enabled = enable
+        self.update_overlay()
 
     def set_trade_loop_assist(self, enable=True):
         """Run the loaded trade_loop.json waypoints (Nav Panel OCR station targeting)."""
@@ -3826,6 +4016,7 @@ class EDAutopilot:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.trade_loop_assist_enabled = enable
+        self.update_overlay()
 
     def ensure_trade_loop_waypoints(self, filepath: str = './waypoints/trade_loop.json') -> bool:
         """Load trade_loop.json if present; return True when waypoints are ready."""
@@ -3855,6 +4046,7 @@ class EDAutopilot:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.powerplay_reinforce_assist_enabled = enable
+        self.update_overlay()
 
     def ensure_powerplay_reinforce_waypoints(
         self, filepath: str = './waypoints/powerplay_reinforce.json'
@@ -3887,18 +4079,21 @@ class EDAutopilot:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.robigo_assist_enabled = enable
+        self.update_overlay()
 
     def set_afk_combat_assist(self, enable=True):
         if not enable and self.afk_combat_assist_enabled:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.afk_combat_assist_enabled = enable
+        self.update_overlay()
 
     def set_dss_assist(self, enable=True):
         if not enable and self.dss_assist_enabled:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.dss_assist_enabled = enable
+        self.update_overlay()
 
     def set_single_waypoint_assist(self, system: str, station: str, enable=True):
         if not enable and self.single_waypoint_enabled:
@@ -3907,6 +4102,7 @@ class EDAutopilot:
         self._single_waypoint_system = system
         self._single_waypoint_station = station
         self.single_waypoint_enabled = enable
+        self.update_overlay()
 
     def test_nav_find_station(self, station_name: str, lock: bool = False) -> bool:
         """Debug/test: open Nav Panel Navigation tab and scroll/OCR for station_name.
@@ -3946,6 +4142,7 @@ class EDAutopilot:
             if self.ap_thread is not None and self.ap_thread.is_alive():
                 self.ctype_async_raise(self.ap_thread, EDAP_Interrupt)
         self.dock_assist_enabled = enable
+        self.update_overlay()
 
     def dock_assist(self):
         """Run only the docking procedure for testing (assumes already in normal space near station)."""
@@ -3978,6 +4175,7 @@ class EDAutopilot:
             except (TypeError, ValueError):
                 self._buy_test_qty = 1
         self.buy_commodities_assist_enabled = enable
+        self.update_overlay()
 
     def buy_commodities_assist(self):
         """Open Commodities Market and buy one commodity — for Debug/Test only. Must be docked."""
@@ -4052,6 +4250,7 @@ class EDAutopilot:
             except (TypeError, ValueError):
                 self._sell_test_qty = 1
         self.sell_commodities_assist_enabled = enable
+        self.update_overlay()
 
     def sell_commodities_assist(self):
         """Open Commodities Market and sell one commodity — for Debug/Test only. Must be docked."""
@@ -4134,12 +4333,12 @@ class EDAutopilot:
         self.config["AutomaticLogout"] = enable
 
     def set_overlay(self, enable=False):
-        # TODO: apply the change without restarting the program
         self.config["OverlayTextEnable"] = enable
-        if not enable:
+        if enable:
+            self.update_overlay()
+        else:
             self.overlay.overlay_clear()
-
-        self.overlay.overlay_paint()
+            self.overlay.overlay_paint()
 
     def set_voice(self, enable=False):
         if enable:
@@ -4212,6 +4411,7 @@ class EDAutopilot:
                 self.total_dist_jumped = 0
                 self.total_jumps = 0
                 fin = True
+                self.start_interdiction_monitoring()
                 # could be deep in call tree when user disables FSD, so need to trap that exception
                 try:
                     fin = self.fsd_assist(self.scrReg)
@@ -4222,6 +4422,8 @@ class EDAutopilot:
                     logger.debug("FSD Assist trapped generic:"+str(e))
                     print("Trapped generic:"+str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.fsd_assist_enabled = False
@@ -4243,6 +4445,7 @@ class EDAutopilot:
                 logger.debug("Running sc_assist")
                 set_focus_elite_window()
                 self.update_overlay()
+                self.start_interdiction_monitoring()
                 try:
                     self.update_ap_status("SC to Target")
                     self.sc_assist(self.scrReg)
@@ -4253,6 +4456,8 @@ class EDAutopilot:
                     print("Trapped generic:"+str(e))
                     logger.debug("SC Assist trapped generic:"+str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 logger.debug("Completed sc_assist")
@@ -4269,6 +4474,7 @@ class EDAutopilot:
                 self.refuel_cnt = 0
                 self.total_dist_jumped = 0
                 self.total_jumps = 0
+                self.start_interdiction_monitoring()
                 try:
                     self.waypoint_assist(self.keys, self.scrReg)
                 except EDAP_Interrupt:
@@ -4278,6 +4484,8 @@ class EDAutopilot:
                     print("Trapped generic:"+str(e))
                     logger.debug("Waypoint Assist trapped generic:"+str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.waypoint_assist_enabled = False
@@ -4292,6 +4500,7 @@ class EDAutopilot:
                 self.refuel_cnt = 0
                 self.total_dist_jumped = 0
                 self.total_jumps = 0
+                self.start_interdiction_monitoring()
                 try:
                     if not self.ensure_trade_loop_waypoints():
                         raise EDAP_Interrupt
@@ -4305,6 +4514,8 @@ class EDAutopilot:
                     print("Trapped generic:" + str(e))
                     logger.debug("Trade Loop Assist trapped generic:" + str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.trade_loop_assist_enabled = False
@@ -4319,6 +4530,7 @@ class EDAutopilot:
                 self.refuel_cnt = 0
                 self.total_dist_jumped = 0
                 self.total_jumps = 0
+                self.start_interdiction_monitoring()
                 try:
                     if not self.ensure_powerplay_reinforce_waypoints():
                         raise EDAP_Interrupt
@@ -4332,6 +4544,8 @@ class EDAutopilot:
                     print("Trapped generic:" + str(e))
                     logger.debug("Powerplay Reinforce Assist trapped generic:" + str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.powerplay_reinforce_assist_enabled = False
@@ -4342,6 +4556,7 @@ class EDAutopilot:
                 logger.debug("Running robigo_assist")
                 set_focus_elite_window()
                 self.update_overlay()
+                self.start_interdiction_monitoring()
                 try:
                     self.robigo_assist()
                 except EDAP_Interrupt:
@@ -4351,6 +4566,8 @@ class EDAutopilot:
                     print("Trapped generic:"+str(e))
                     logger.debug("Robigo Assist trapped generic:"+str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.robigo_assist_enabled = False
@@ -4394,6 +4611,7 @@ class EDAutopilot:
 
             elif self.single_waypoint_enabled:
                 self.update_overlay()
+                self.start_interdiction_monitoring()
                 try:
                     self.single_waypoint_assist()
                 except EDAP_Interrupt:
@@ -4403,6 +4621,8 @@ class EDAutopilot:
                     print("Trapped generic:" + str(e))
                     logger.debug("Single Waypoint Assist trapped generic:" + str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_interdiction_monitoring()
 
                 self.stop_sco_monitoring()
                 self.single_waypoint_enabled = False

@@ -29,6 +29,7 @@ For those wanting a detailed list, refer to the [Keyboard](https://github.com/bo
 * Fuel Threshold Abort : Level at which AP will terminate, because we are not scooping well.
 
 ## Overlay
+* Enable : Draw live autopilot state over the Elite Dangerous client window (AP mode, current step status, ship status, system, jumps, ETA).
 * X Offset : Offset left the screen to start place overlay text.
 * Y Offset : Offset down the screen to start place overlay text.
 * Font Size : Font size of the overlay.

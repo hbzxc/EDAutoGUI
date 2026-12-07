@@ -148,6 +148,7 @@ class APGui:
             'Refuel Threshold': "If fuel level get below this level, \nit will attempt refuel.",
             'Scoop Timeout': "Number of second to wait for full tank, \nmight mean we are not scooping well or got a small scooper",
             'Fuel Threshold Abort': "Level at which AP will terminate, \nbecause we are not scooping well.",
+            'Enable Overlay': "Draw AP mode and live status (Align, Jump, Escaping interdiction, etc.) over the Elite Dangerous window.",
             'X Offset': "Offset left the screen to start place overlay text.",
             'Y Offset': "Offset down the screen to start place overlay text.",
             'Font Size': "Font size of the overlay.",
@@ -405,6 +406,10 @@ class APGui:
             if 'Trade Loop Assist' in self.checkboxvar:
                 self.checkboxvar['Trade Loop Assist'].set(0)
                 self.check_cb('Trade Loop Assist')
+
+            if 'Powerplay Reinforce Assist' in self.checkboxvar:
+                self.checkboxvar['Powerplay Reinforce Assist'].set(0)
+                self.check_cb('Powerplay Reinforce Assist')
 
             self.checkboxvar['Robigo Assist'].set(0)
             self.check_cb('Robigo Assist')
@@ -1542,6 +1547,7 @@ class APGui:
         blk_overlay.grid(row=1, column=1, padx=2, pady=2, sticky="NSEW")
         self.checkboxvar['Enable Overlay'] = tk.BooleanVar()
         cb_enable = ttk.Checkbutton(blk_overlay, text='Enable', variable=self.checkboxvar['Enable Overlay'], command=(lambda field='Enable Overlay': self.check_cb(field)))
+        ToolTip(cb_enable, msg=self.tooltips['Enable Overlay'], delay=1.0, bg="#808080", fg="#FFFFFF")
         cb_enable.grid(row=0, column=0, columnspan=2, sticky=tk.W)
         self.entries['overlay'] = self.makeform(blk_overlay, FORM_TYPE_SPINBOX, overlay_entry_fields, 1, 1.0, 0.0, 3000.0)
 

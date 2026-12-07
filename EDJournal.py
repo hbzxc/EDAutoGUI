@@ -273,6 +273,8 @@ class EDJournal:
     def reset_items(self):
         self.ship['under_attack'] = False
         self.ship['fighter_destroyed'] = False
+        # Historical Interdicted events in the current journal must not trigger AP escape
+        self.ship['interdicted'] = False
 
     def get_latest_log(self, path_logs=None):
         """Returns the full path of the latest (most recent) elite log file (journal) from specified path"""

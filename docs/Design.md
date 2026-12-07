@@ -35,6 +35,12 @@
 * wait for up to 120 sec for dock complete... select refuel and repair
 * If a trade is defined, execute the trade
 
+## Interdiction handling
+* While any flight assist runs, a background **interdiction monitor** polls `Status.json` (`Being Interdicted`) and journal `Interdicted`.
+* Escape path: submit (throttle 0) → throttle 100% → boost through FSD cooldown → re-enter supercruise.
+* Flight loops still call `interdiction_check()` so they can re-align / restore throttle after the monitor (or the loop itself) clears the pull.
+* Long waits (FSD charge/jump, post-star positioning) use interruptible sleeps that keep polling.
+
 ## Waypoint Assist Flow
 * prompt/open/readin  waypoint file
 * Loop:
@@ -49,6 +55,6 @@
  
 # Enhancement ideas
 * A lot more error trapping needs to be put into the code, there is also a lot of corner cases to deal with
-* Handle Thargoid interdiction will in Hyperspace
+* Handle Thargoid interdiction will in Hyperspace (partial: charging flag included in submit loop)
 * Enhance SC Interdiction flow (hard to test)
 * FSS/ELW screen region needs to be able to handle diff screen resolutions
