@@ -10,6 +10,7 @@ from EDlogger import logger
 from PowerplayData import reinforcement_commodity_for, spansh_power_name
 from PowerplayFinder import PowerplayFinder, PowerplayLoop
 from ShipTradeStats import build_ship_trade_stats
+from TreeviewSort import TreeColumnSorter
 
 
 class PowerplayTab:
@@ -118,6 +119,11 @@ class PowerplayTab:
         for key, (title, width) in headings.items():
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, anchor=tk.W if key in ('commodity', 'pickup', 'deliver') else tk.E)
+        self._tree_sorter = TreeColumnSorter(
+            self.tree,
+            titles={k: t for k, (t, _w) in headings.items()},
+            numeric_columns=frozenset({'ly', 'origin', 'jumps', 'pls', 'dls'}),
+        )
         scroll = ttk.Scrollbar(tree_fr, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.grid(row=0, column=0, sticky='nsew')
@@ -195,6 +201,7 @@ class PowerplayTab:
                 self.loops = []
                 for iid in self.tree.get_children():
                     self.tree.delete(iid)
+                self._tree_sorter.reset_indicators()
                 if result is None:
                     self.status_var.set(f'Find failed: {err}')
                     return

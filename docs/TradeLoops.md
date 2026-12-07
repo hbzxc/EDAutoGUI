@@ -1,6 +1,13 @@
-# Trade Loops (Spansh)
+# Trade Loops
 
-The **Trade Loops** tab finds **buy→sell** commodity trades from your current station using [Spansh](https://spansh.co.uk/trade) (local `Market.json` + `/commodity/sell`, many destinations), then exports a waypoint file for **Trade Loop Assist** (Main tab).
+The **Trade Loops** tab finds **buy→sell** commodity trades from your current station using either [Spansh](https://spansh.co.uk/trade) or [Ardent Insight](https://ardent-insight.com) (local `Market.json` + sell/buy search), then exports a waypoint file for **Trade Loop Assist** (Main tab).
+
+Use **Load from** on the tab to pick **Ardent** (default; nearby imports/exports) or **Spansh**. The choice is stored as `TradeMarketSource` and also applies to Shopping and Powerplay filler trades.
+
+**Route mode**:
+
+- **Round-trip** (default) — classic A↔B with optional return load.
+- **Multi-hop** — greedy open chain: buy→sell→buy→sell across several stations (works with Spansh or Ardent; no Spansh trade-planner job). Set **Max hops** (2–5).
 
 ## Flow
 
@@ -8,13 +15,13 @@ The **Trade Loops** tab finds **buy→sell** commodity trades from your current 
 2. Open **Trade Loops**, click **Refresh ship** if needed.
 3. Set **Trade hop range (LY)** if you want a laden range lower than Loadout `MaxJumpRange` (0 = use Loadout).
 4. Set **Max jumps** (1–5) if you want sell stations farther than one FSD hop (Galaxy Map plots the multi-jump route).
-5. **Find Loops** — reads local `Market.json` buyables, queries Spansh `/commodity/sell` for outbound legs, then probes destination exports with `/commodity/buy` for a return load.
-6. Select a row (or **Auto-Select Best**) and **Use Selected**. Ranking uses **combined** outbound + return profit.
-7. That writes `waypoints/trade_loop.json` and loads it into the Waypoints editor:
-   - WP1: sell return commodity (if any), then buy outbound at current station  
-   - WP2: sell outbound, then buy return at destination  
-   - WP3: `REPEAT` (fly back and run again)
-8. Enable **Trade Loop Assist** on the Main tab (or check **Start Trade Loop Assist after apply**).
+5. Pick **Route mode**. For Multi-hop, set **Max hops**.
+6. **Find Loops** — Round-trip: local `Market.json` buyables → sell search → optional return load. Multi-hop: same seed outbound legs, then greedily extend using destination exports.
+7. Select a row (or **Auto-Select Best**) and **Use Selected**.
+8. That writes `waypoints/trade_loop.json` and loads it into the Waypoints editor:
+   - Round-trip: WP1 buy (+ sell return), WP2 sell (+ buy return), WP3 `REPEAT`
+   - Multi-hop: one waypoint per station (sell previous / buy next), then `REPEAT`
+9. Enable **Trade Loop Assist** on the Main tab (or check **Start Trade Loop Assist after apply**).
 
 Stations are targeted by **Nav Panel OCR** using the Spansh station names (not System Map bookmark #1). If the ship has a **Supercruise Assist** module, Nav selects SCA (one right of Lock Destination), aligns, then waits for arrival; otherwise it locks the destination and uses the custom SC Assist flight loop.
 
@@ -36,9 +43,12 @@ When **Trade Loop Assist** starts, it reads `Cargo.json` and resumes at the stat
 
 | Key | Default | Meaning |
 |---|---|---|
-| `TradeJumpRange` | 0 | LY per hop for Spansh (`max_hop_distance`). 0 = use Loadout |
+| `TradeMarketSource` | ardent | `ardent` or `spansh` — market API for Find Loops / Shopping / PP fillers |
+| `TradeJumpRange` | 0 | LY per hop for search radius. 0 = use Loadout |
 | `TradeLoopDefaultJumpRange` | 30 | Fallback if Loadout range missing |
-| `TradeLoopMaxJumps` | 1 | Max FSD jumps to sell (1–5). Expands search to hop-range × jumps; still one buy→sell |
+| `TradeLoopRouteMode` | roundtrip | `roundtrip` or `multihop` |
+| `TradeLoopMaxHops` | 3 | Multi-hop only: max buy→sell legs (2–5) |
+| `TradeLoopMaxJumps` | 1 | Max FSD jumps per buy→sell leg (1–5). Expands search to hop-range × jumps |
 | `TradeLoopMaxArrivalLs` | 0 | Max sell-station distance-to-arrival in light seconds from the star (0 = no limit) |
 | `TradeLoopMinProfitPerTon` | 1000 | Filter low-margin trades |
 | `TradeLoopResultLimit` | 15 | Max rows listed |
@@ -58,6 +68,9 @@ When **Trade Loop Assist** starts, it reads `Cargo.json` and resumes at the stat
 - Spansh `/trade/route` only returns a single “best” route and is slow (job poll); Find Loops uses parallel `/commodity/sell` + `/commodity/buy` instead. EDDN is a live push feed, not a query API — Spansh already indexes that data.
 - Open the Commodities Market once before Find Loops so `Market.json` is fresh (needed for outbound buy prices and origin sell prices on the return).
 - Spansh data depends on community market updates; stale markets can fail in-game.
-- Ranking score = **combined profit / (jumps × 2)** so return loads raise a loop’s place in the list.
+- Round-trip ranking score = **combined profit / (jumps × 2)** so return loads raise a loop’s place in the list.
+- Multi-hop ranking score = **total chain profit / total jumps**; chains are open (not forced back to origin).
+- Multi-hop prefers routes with **≥2 hops**; if nothing extends, 1-hop seeds are shown with a warning. Spansh often omits station export lists — the planner falls back to probing seed commodities as possible next buys (Ardent can list system exports directly).
+- Multi-hop `REPEAT` flies empty from the last sell station back to WP1; that reposition is intentional so Assist can cycle the chain.
 - Trade Loop Assist uses current cargo to pick the next sell station on start (partial loops resume without restarting from WP1).
 - Please be polite to Spansh’s API; avoid spamming Find Loops.

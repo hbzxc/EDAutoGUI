@@ -78,9 +78,12 @@ These keys live in `configs/AP.json` (defaults are filled on load if missing):
 | `AutolaunchMinDelay` | 0.0 | Optional minimum seconds before boost (banner OCR is primary) |
 | `AutolaunchClearExtraDelay` | 3.0 | Extra settle time after clear before throttle/boost |
 | `SupercruiseEngageTimeout` | 90.0 | Max seconds for MassLocked / FSD-jump boost loops in `sc_engage` |
-| `TradeJumpRange` | 0 | Spansh trade hop LY; 0 = use Loadout `MaxJumpRange` |
+| `TradeMarketSource` | ardent | `ardent` or `spansh` market backend (Trade Loops / Shopping / PP fillers) |
+| `TradeJumpRange` | 0 | Trade hop LY; 0 = use Loadout `MaxJumpRange` |
 | `TradeLoopDefaultJumpRange` | 30.0 | Fallback hop LY if Loadout range unknown |
-| `TradeLoopMinProfitPerTon` | 1000 | Min Spansh profit/ton to list a loop |
+| `TradeLoopRouteMode` | roundtrip | `roundtrip` or `multihop` Trade Loops planner |
+| `TradeLoopMaxHops` | 3 | Multi-hop chain length (2–5 buy→sell legs) |
+| `TradeLoopMinProfitPerTon` | 1000 | Min profit/ton to list a loop/leg |
 | `TradeLoopMaxArrivalLs` | 0 | Max sell-station distance-to-arrival (LS); 0 = no limit |
 | `TradeLoopResultLimit` | 15 | Max trade loops shown |
 | `TradeLoopCommodityQueries` | 10 | Local buyables to query on Spansh sell search |

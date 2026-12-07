@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 
+from ArdentClient import ArdentClient, ArdentError, create_trade_market_client
 from EDlogger import logger
 from MarketParser import MarketParser
 from ShipTradeStats import ShipTradeStats, build_ship_trade_stats
@@ -66,20 +68,132 @@ class TradeLoopSearchResult:
     stats: ShipTradeStats | None = None
 
 
+@dataclass
+class TradeRouteLeg:
+    """Single buy→sell hop in a multi-hop chain."""
+    commodity: str
+    buy_system: str
+    buy_station: str
+    sell_system: str
+    sell_station: str
+    buy_price: int
+    sell_price: int
+    amount: int
+    profit_per_ton: int
+    total_profit: int
+    distance_ly: float
+    jumps_out: int
+    arrival_ls: float = 0.0
+    dest_exports: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_loop(cls, loop: TradeLoop) -> TradeRouteLeg:
+        return cls(
+            commodity=loop.commodity,
+            buy_system=loop.buy_system,
+            buy_station=loop.buy_station,
+            sell_system=loop.sell_system,
+            sell_station=loop.sell_station,
+            buy_price=loop.buy_price,
+            sell_price=loop.sell_price,
+            amount=loop.amount,
+            profit_per_ton=loop.profit_per_ton,
+            total_profit=loop.total_profit,
+            distance_ly=loop.distance_ly,
+            jumps_out=loop.jumps_out,
+            arrival_ls=loop.arrival_ls,
+            dest_exports=list(loop.dest_exports or []),
+        )
+
+    @property
+    def short_label(self) -> str:
+        return (
+            f'{self.commodity}: {self.buy_system}/{self.buy_station} → '
+            f'{self.sell_system}/{self.sell_station}'
+        )
+
+
+@dataclass
+class TradeMultiRoute:
+    """Open greedy chain of buy→sell hops (no forced return to origin)."""
+    legs: list[TradeRouteLeg] = field(default_factory=list)
+    total_profit: int = 0
+    total_ly: float = 0.0
+    total_jumps: int = 0
+    score: float = 0.0
+
+    def recompute(self) -> None:
+        self.total_profit = sum(int(leg.total_profit) for leg in self.legs)
+        self.total_ly = sum(float(leg.distance_ly) for leg in self.legs)
+        self.total_jumps = sum(int(leg.jumps_out) for leg in self.legs)
+        self.score = float(self.total_profit) / float(max(self.total_jumps, 1))
+
+    @property
+    def hop_count(self) -> int:
+        return len(self.legs)
+
+    @property
+    def route_path(self) -> str:
+        if not self.legs:
+            return ''
+        parts = [f'{self.legs[0].buy_system}/{self.legs[0].buy_station}']
+        for leg in self.legs:
+            parts.append(f'{leg.sell_system}/{leg.sell_station}')
+        return ' → '.join(parts)
+
+    @property
+    def commodities(self) -> str:
+        return ' | '.join(leg.commodity for leg in self.legs)
+
+    @property
+    def label(self) -> str:
+        bits = [leg.short_label for leg in self.legs]
+        return (
+            f'{len(self.legs)}-hop: {" | ".join(bits)} '
+            f'(~{self.total_profit:,} cr, {self.total_jumps}j/{self.total_ly:.1f}ly)'
+        )
+
+
+@dataclass
+class TradeMultiRouteSearchResult:
+    routes: list[TradeMultiRoute] = field(default_factory=list)
+    error: str = ''
+    stats: ShipTradeStats | None = None
+
+
 class TradeLoopFinder:
-    """Find buy→sell loops from the current market via Spansh commodity sell search.
+    """Find buy→sell loops or multi-hop chains from the current market.
 
-    Optionally discovers a return load (buy at destination, sell at origin) and ranks
-    by combined round-trip profit.
+    Round-trip mode optionally discovers a return load and ranks by combined profit.
+    Multi-hop mode greedily chains outbound legs (Spansh or Ardent).
 
-    Note: Spansh `/trade/route` returns a single best route (not a candidate list).
-    We therefore query `/commodity/sell` for each buyable commodity to list many options.
+    Market source is `TradeMarketSource` in AP.json (`spansh` | `ardent`).
     """
 
-    def __init__(self, ap, client: SpanshClient | None = None):
+    def __init__(self, ap, client=None):
         self.ap = ap
-        self.client = client or SpanshClient()
+        self.client = client or create_trade_market_client(ap)
         self.market_parser = MarketParser()
+
+    def set_market_source(self, source: str | None = None) -> None:
+        """Rebuild market client from config or explicit 'spansh' / 'ardent'."""
+        if source is not None:
+            self.ap.config['TradeMarketSource'] = str(source).strip().lower() or 'ardent'
+        self.client = create_trade_market_client(self.ap)
+
+    @property
+    def market_source_name(self) -> str:
+        return 'Ardent' if isinstance(self.client, ArdentClient) else 'Spansh'
+
+    def _commodity_sell(self, system: str, commodity: str, amount: int, max_ly: float):
+        if isinstance(self.client, ArdentClient):
+            return self.client.commodity_sell(system, commodity, amount, max_distance=max_ly)
+        return self.client.commodity_sell(system, commodity, amount)
+
+    def _commodity_buy(self, system: str, commodity: str, amount: int, max_ly: float):
+        if isinstance(self.client, ArdentClient):
+            return self.client.commodity_buy(system, commodity, amount, max_distance=max_ly)
+        return self.client.commodity_buy(system, commodity, amount)
 
     def find_loops(
         self,
@@ -204,16 +318,18 @@ class TradeLoopFinder:
         total_q = len(queries)
         done_q = 0
 
+        src_name = self.market_source_name
+
         def _sell_one(name: str, amount: int) -> tuple[str, list[dict[str, Any]] | None, str]:
             try:
-                return name, self.client.commodity_sell(buy_system, name, amount), ''
-            except SpanshError as e:
+                return name, self._commodity_sell(buy_system, name, amount, leg_ly), ''
+            except (SpanshError, ArdentError) as e:
                 return name, None, str(e)
             except Exception as e:
                 logger.exception(f'TradeLoopFinder commodity_sell unexpected for {name}')
                 return name, None, str(e)
 
-        report(f'Querying Spansh sell markets ({total_q} commodities, {parallel} parallel)…')
+        report(f'Querying {src_name} sell markets ({total_q} commodities, {parallel} parallel)…')
         buy_by_name = {n: (bp, amt) for n, bp, amt in queries}
 
         with ThreadPoolExecutor(max_workers=parallel) as pool:
@@ -225,12 +341,11 @@ class TradeLoopFinder:
                 name, rows, err = fut.result()
                 done_q += 1
                 buy_price, amount = buy_by_name[name]
-                report(f'Spansh sell {done_q}/{total_q}: {name}' + (' (failed)' if err else '…'))
+                report(f'{src_name} sell {done_q}/{total_q}: {name}' + (' (failed)' if err else '…'))
                 if err or rows is None:
                     errors.append(f'{name}: {err}')
                     logger.warning(f'TradeLoopFinder commodity_sell failed for {name}: {err}')
                     continue
-                # Filter all Spansh rows first — early truncate dropped valid farther sells
                 for row in rows:
                     loop = self._loop_from_sell_row(
                         row,
@@ -266,8 +381,8 @@ class TradeLoopFinder:
                     seen.add(key)
                     loops.append(loop)
 
-        # Optional: Spansh /trade/route is a slow polled job and only adds one "best" route
-        if enrich_route:
+        # Optional: Spansh /trade/route only (Ardent has no equivalent planner job)
+        if enrich_route and isinstance(self.client, SpanshClient):
             report('Enriching with Spansh best trade route…')
             try:
                 raw = self.client.trade_route(
@@ -397,6 +512,9 @@ class TradeLoopFinder:
         seen_q: set[tuple[str, str, str]] = set()
         for loop in ranked_dests:
             exports = list(loop.dest_exports or [])
+            if not exports and isinstance(self.client, ArdentClient):
+                exports = self.client.system_export_names(loop.sell_system)
+                loop.dest_exports = list(exports)
             # Prefer exports the origin will buy
             preferred = [e for e in exports if e in origin_imports]
             candidates = preferred or exports
@@ -420,10 +538,21 @@ class TradeLoopFinder:
             progress('No return-leg export candidates.')
             return
 
+        # Search radius for return buys (from dest toward origin neighborhood)
+        ret_ly = float(self.ap.config.get('TradeJumpRange', 0) or 0) or 50.0
+        try:
+            ret_ly = max(
+                ret_ly,
+                float(build_ship_trade_stats(self.ap).trade_jump_range or 50.0)
+                * max(1, int(self.ap.config.get('TradeLoopMaxJumps', 1) or 1)),
+            )
+        except Exception:
+            pass
+
         def _buy_one(dest_sys: str, commodity: str) -> tuple[str, str, list[dict[str, Any]] | None, str]:
             try:
-                return dest_sys, commodity, self.client.commodity_buy(dest_sys, commodity, cargo), ''
-            except SpanshError as e:
+                return dest_sys, commodity, self._commodity_buy(dest_sys, commodity, cargo, ret_ly), ''
+            except (SpanshError, ArdentError) as e:
                 return dest_sys, commodity, None, str(e)
             except Exception as e:
                 logger.exception(f'TradeLoopFinder commodity_buy unexpected for {commodity}@{dest_sys}')
@@ -532,9 +661,11 @@ class TradeLoopFinder:
         origin_system: str,
         origin_station: str,
     ) -> tuple[int, int]:
-        """Fallback sell price at origin via Spansh sell search from destination."""
+        """Fallback sell price at origin via market sell search from destination."""
         try:
-            rows = self.client.commodity_sell(dest_system, commodity, cargo)
+            hop = float(build_ship_trade_stats(self.ap).trade_jump_range or 50.0)
+            max_j = max(1, int(self.ap.config.get('TradeLoopMaxJumps', 3) or 3))
+            rows = self._commodity_sell(dest_system, commodity, cargo, hop * max_j * 1.5)
         except Exception:
             return 0, 0
         for row in rows or []:
@@ -752,76 +883,82 @@ class TradeLoopFinder:
         )
         parallel = max(1, min(int(self.ap.config.get('TradeLoopParallelQueries', 6) or 6), 10))
 
+        src = self.market_source_name
         report(
-            f'Spansh best trade {buy_system}/{buy_station} → '
+            f'{src} best trade {buy_system}/{buy_station} → '
             f'{sell_system}/{sell_station}…'
         )
 
         best: TradeLoop | None = None
         candidate_names: list[str] = []
+        rows: list[dict[str, Any]] = []
 
-        # 1) trade_route — keep rows that land on the peer station
-        try:
-            rows = self.client.trade_route(
-                buy_system,
-                buy_station,
-                max_cargo=cargo,
-                max_hop_distance=max(hop, 1.0) * max_jumps,
-                max_hops=max_jumps,
-                requires_large_pad=bool(stats.requires_large_pad),
-                allow_planetary=bool(self.ap.config.get('TradeLoopAllowPlanetary', False)),
-                allow_player_owned=bool(self.ap.config.get('TradeLoopAllowPlayerOwned', False)),
-                max_system_distance=max(sys_dist, 5.0),
-                max_wait=25.0,  # keep Powerplay apply responsive
-            )
-        except SpanshError as e:
-            logger.warning(f'find_best_leg trade_route failed: {e}')
-            rows = []
-        except Exception:
-            logger.exception('find_best_leg trade_route unexpected')
-            rows = []
+        # 1) Spansh trade_route — keep rows that land on the peer station
+        if isinstance(self.client, SpanshClient):
+            try:
+                rows = self.client.trade_route(
+                    buy_system,
+                    buy_station,
+                    max_cargo=cargo,
+                    max_hop_distance=max(hop, 1.0) * max_jumps,
+                    max_hops=max_jumps,
+                    requires_large_pad=bool(stats.requires_large_pad),
+                    allow_planetary=bool(self.ap.config.get('TradeLoopAllowPlanetary', False)),
+                    allow_player_owned=bool(self.ap.config.get('TradeLoopAllowPlayerOwned', False)),
+                    max_system_distance=max(sys_dist, 5.0),
+                    max_wait=25.0,
+                )
+            except SpanshError as e:
+                logger.warning(f'find_best_leg trade_route failed: {e}')
+                rows = []
+            except Exception:
+                logger.exception('find_best_leg trade_route unexpected')
+                rows = []
 
-        for row in rows or []:
-            for loop in self._parse_route_row_all(row, hop):
-                if loop.commodity.upper() in exclude:
-                    continue
-                if loop.commodity not in candidate_names:
-                    candidate_names.append(loop.commodity)
-                if not self._row_matches_station(
-                    {
-                        'system_name': loop.sell_system,
-                        'name': loop.sell_station,
-                    },
-                    sell_system,
-                    sell_station,
-                ):
-                    continue
-                if loop.profit_per_ton < min_profit:
-                    continue
-                if best is None or loop.total_profit > best.total_profit:
-                    best = loop
+            for row in rows or []:
+                for loop in self._parse_route_row_all(row, hop):
+                    if loop.commodity.upper() in exclude:
+                        continue
+                    if loop.commodity not in candidate_names:
+                        candidate_names.append(loop.commodity)
+                    if not self._row_matches_station(
+                        {
+                            'system_name': loop.sell_system,
+                            'name': loop.sell_station,
+                        },
+                        sell_system,
+                        sell_station,
+                    ):
+                        continue
+                    if loop.profit_per_ton < min_profit:
+                        continue
+                    if best is None or loop.total_profit > best.total_profit:
+                        best = loop
 
-        if best is not None:
-            report(
-                f'Best filler: {best.commodity} '
-                f'(~{best.profit_per_ton:,} cr/t, Spansh ~{best.amount}t)'
-            )
-            return best
+            if best is not None:
+                report(
+                    f'Best filler: {best.commodity} '
+                    f'(~{best.profit_per_ton:,} cr/t, ~{best.amount}t)'
+                )
+                return best
+        elif isinstance(self.client, ArdentClient):
+            # Seed candidates from buy-system exports
+            for name in self.client.system_export_names(buy_system):
+                if name.upper() not in exclude and name not in candidate_names:
+                    candidate_names.append(name)
 
-        # 2) Fallback: commodity_sell for exports seen on trade_route (wrong dest)
-        #    and match the peer station explicitly.
+        # 2) Fallback / Ardent: commodity_sell probe → match peer station
         if not candidate_names:
-            report('No trade_route candidates for fixed station pair.')
+            report(f'No {src} candidates for fixed station pair.')
             return None
 
         report(
-            f'trade_route missed peer station — probing {len(candidate_names)} '
-            f'exports via commodity_sell…'
+            f'Probing {len(candidate_names)} exports via {src} sell search…'
         )
 
         def _sell_one(name: str) -> tuple[str, list[dict[str, Any]] | None]:
             try:
-                return name, self.client.commodity_sell(buy_system, name, cargo)
+                return name, self._commodity_sell(buy_system, name, cargo, sys_dist)
             except Exception as e:
                 logger.warning(f'find_best_leg commodity_sell {name}: {e}')
                 return name, None
@@ -850,7 +987,7 @@ class TradeLoopFinder:
                 # If buy price unknown, try commodity_buy at buy station
                 if buy_price <= 0:
                     try:
-                        brows = self.client.commodity_buy(buy_system, name, cargo)
+                        brows = self._commodity_buy(buy_system, name, cargo, sys_dist)
                     except Exception:
                         brows = None
                     for brow in brows or []:
@@ -886,6 +1023,449 @@ class TradeLoopFinder:
         else:
             report('No profitable filler trade for this station pair.')
         return best
+
+    def find_multi_hop_routes(
+        self,
+        stats: ShipTradeStats | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> TradeMultiRouteSearchResult:
+        """Greedy multi-hop chains from the docked market (Spansh or Ardent)."""
+        def report(msg: str) -> None:
+            if progress:
+                try:
+                    progress(msg)
+                except Exception:
+                    pass
+
+        stats = stats or build_ship_trade_stats(self.ap)
+        out = TradeMultiRouteSearchResult(stats=stats)
+
+        max_hops = int(self.ap.config.get('TradeLoopMaxHops', 3) or 3)
+        max_hops = max(2, min(max_hops, 5))
+        limit = int(self.ap.config.get('TradeLoopResultLimit', 15) or 15)
+        limit = max(1, min(limit, 30))
+        # Keep seed set small — each seed triggers many API probes when extending
+        seed_cap = max(1, min(limit, 8))
+        min_profit = int(self.ap.config.get('TradeLoopMinProfitPerTon', 1000) or 0)
+        max_jumps = max(1, min(int(self.ap.config.get('TradeLoopMaxJumps', 1) or 1), 5))
+        ship_hop_ly = float(stats.trade_jump_range or 0) or 50.0
+        leg_ly = ship_hop_ly * max_jumps
+        if 'TradeLoopMaxArrivalLs' in self.ap.config:
+            max_arrival_ls = float(self.ap.config.get('TradeLoopMaxArrivalLs') or 0)
+        else:
+            max_arrival_ls = float(self.ap.config.get('TradeLoopMaxDistanceLy', 0) or 0)
+        require_large = bool(stats.requires_large_pad)
+        allow_planetary = bool(self.ap.config.get('TradeLoopAllowPlanetary', False))
+        allow_player = bool(self.ap.config.get('TradeLoopAllowPlayerOwned', False))
+        allow_asteroid = bool(self.ap.config.get('TradeLoopAllowAsteroidBase', False))
+        export_queries = max(1, min(int(self.ap.config.get('TradeLoopCommodityQueries', 10) or 10), 12))
+        parallel = max(1, min(int(self.ap.config.get('TradeLoopParallelQueries', 6) or 6), 10))
+        cargo = int(stats.cargo_free or stats.cargo_capacity or 0)
+        if cargo <= 0:
+            cargo = int(stats.cargo_capacity or 0) or 200
+
+        # Seed hop-1 without return-leg enrich
+        prev_return = self.ap.config.get('TradeLoopEnableReturnLeg', True)
+        prev_enrich = self.ap.config.get('TradeLoopEnrichTradeRoute', False)
+        self.ap.config['TradeLoopEnableReturnLeg'] = False
+        self.ap.config['TradeLoopEnrichTradeRoute'] = False
+        try:
+            report(f'Seeding multi-hop routes (max {max_hops} hops)…')
+            seed_result = self.find_loops(stats, progress=progress)
+        finally:
+            self.ap.config['TradeLoopEnableReturnLeg'] = prev_return
+            self.ap.config['TradeLoopEnrichTradeRoute'] = prev_enrich
+
+        out.stats = seed_result.stats or stats
+        if seed_result.error and not seed_result.loops:
+            out.error = seed_result.error
+            return out
+
+        # Rank seeds by outbound profit (find_loops score assumes round-trip jumps×2)
+        ranked_seeds = sorted(
+            seed_result.loops or [],
+            key=lambda L: (int(L.total_profit), int(L.profit_per_ton)),
+            reverse=True,
+        )
+        seeds = ranked_seeds[:seed_cap]
+        if not seeds:
+            out.error = seed_result.error or 'No outbound legs to seed a multi-hop route.'
+            return out
+
+        # Fallback export shortlist when Spansh omits dest_exports (common)
+        fallback_exports: list[str] = []
+        seen_fb: set[str] = set()
+        for loop in ranked_seeds:
+            name = (loop.commodity or '').strip()
+            key = name.upper()
+            if not name or key in seen_fb:
+                continue
+            seen_fb.add(key)
+            fallback_exports.append(name)
+        for loop in ranked_seeds:
+            for name in loop.dest_exports or []:
+                key = (name or '').strip().upper()
+                if not key or key in seen_fb:
+                    continue
+                seen_fb.add(key)
+                fallback_exports.append(name.strip())
+
+        # Shared caches across all seed extensions (lock for thread-pool probes)
+        buy_cache: dict[tuple[str, str, str], tuple[int, int]] = {}
+        sell_cache: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        export_cache: dict[str, list[str]] = {}
+        cache_lock = threading.Lock()
+
+        routes: list[TradeMultiRoute] = []
+        for i, seed in enumerate(seeds, start=1):
+            report(f'Extending seed {i}/{len(seeds)}: {seed.commodity}…')
+            route = TradeMultiRoute(legs=[TradeRouteLeg.from_loop(seed)])
+            route.recompute()
+            visited_stations = {
+                (seed.buy_system.strip().upper(), seed.buy_station.strip().upper()),
+                (seed.sell_system.strip().upper(), seed.sell_station.strip().upper()),
+            }
+            # Only block the commodity just traded (not the whole chain forever)
+            last_commodity = seed.commodity.strip().upper()
+
+            while len(route.legs) < max_hops:
+                last = route.legs[-1]
+                nxt = self._best_next_multi_hop_leg(
+                    from_system=last.sell_system,
+                    from_station=last.sell_station,
+                    cargo=cargo,
+                    export_names=list(last.dest_exports or []),
+                    fallback_exports=fallback_exports,
+                    export_queries=export_queries,
+                    exclude_commodities={last_commodity} if last_commodity else set(),
+                    visited_stations=visited_stations,
+                    min_profit=min_profit,
+                    leg_ly=leg_ly,
+                    ship_hop_ly=ship_hop_ly,
+                    max_jumps=max_jumps,
+                    max_arrival_ls=max_arrival_ls,
+                    require_large=require_large,
+                    allow_planetary=allow_planetary,
+                    allow_player=allow_player,
+                    allow_asteroid=allow_asteroid,
+                    parallel=parallel,
+                    buy_cache=buy_cache,
+                    sell_cache=sell_cache,
+                    export_cache=export_cache,
+                    cache_lock=cache_lock,
+                    progress=report,
+                )
+                if nxt is None:
+                    break
+                route.legs.append(nxt)
+                route.recompute()
+                visited_stations.add(
+                    (nxt.sell_system.strip().upper(), nxt.sell_station.strip().upper())
+                )
+                last_commodity = nxt.commodity.strip().upper()
+
+            routes.append(route)
+
+        # Prefer real multi-hop chains; demote pure 1-hop seeds
+        multi = [r for r in routes if r.hop_count >= 2]
+        single = [r for r in routes if r.hop_count < 2]
+        multi.sort(key=lambda r: (r.score, r.hop_count, r.total_profit), reverse=True)
+        single.sort(key=lambda r: (r.score, r.total_profit), reverse=True)
+
+        # Dedupe by station path
+        ordered = multi + single
+        deduped: list[TradeMultiRoute] = []
+        seen_paths: set[str] = set()
+        for route in ordered:
+            path_key = route.route_path.strip().upper()
+            if path_key in seen_paths:
+                continue
+            seen_paths.add(path_key)
+            deduped.append(route)
+
+        if multi:
+            out.routes = [r for r in deduped if r.hop_count >= 2][:limit]
+        else:
+            # Nothing extended — still return best 1-hop with a clear warning
+            out.routes = deduped[:limit]
+            out.error = (
+                'Could not extend beyond 1 hop (missing destination exports / buy prices). '
+                'Try Ardent, raise Max jumps, or lower min profit.'
+            )
+
+        if not out.routes:
+            out.error = seed_result.error or 'No multi-hop routes found.'
+        else:
+            logger.info(
+                f'TradeLoopFinder multi-hop: {len(out.routes)} route(s) '
+                f'({sum(1 for r in out.routes if r.hop_count >= 2)} with ≥2 hops), '
+                f'max hops={max_hops}, seeds={len(seeds)}, '
+                f'buy_cache={len(buy_cache)} sell_cache={len(sell_cache)}'
+            )
+        return out
+
+    def _station_export_names(
+        self,
+        system: str,
+        hinted: list[str],
+        *,
+        station: str | None = None,
+        fallback: list[str] | None = None,
+        export_cache: dict[str, list[str]] | None = None,
+    ) -> list[str]:
+        """Export commodity names for a system/station (hints → Ardent → fallback)."""
+        cache_key = (
+            f'{(system or "").strip().upper()}|{(station or "").strip().upper()}'
+        )
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def _add(n: str) -> None:
+            key = (n or '').strip().upper()
+            if not key or key in seen:
+                return
+            seen.add(key)
+            names.append(n.strip())
+
+        for n in hinted or []:
+            _add(n)
+
+        cached = (export_cache or {}).get(cache_key) if cache_key else None
+        if cached is not None:
+            for n in cached:
+                _add(n)
+        elif (system or '').strip() and isinstance(self.client, ArdentClient):
+            ardent_names = self.client.system_export_names(system, station=station) or []
+            if export_cache is not None:
+                export_cache[cache_key] = list(ardent_names)
+            for n in ardent_names:
+                _add(n)
+        elif export_cache is not None and cache_key:
+            # Spansh: no system-export endpoint — mark empty so we don't re-query
+            export_cache[cache_key] = []
+
+        for n in fallback or []:
+            _add(n)
+        return names
+
+    def _best_next_multi_hop_leg(
+        self,
+        *,
+        from_system: str,
+        from_station: str,
+        cargo: int,
+        export_names: list[str],
+        fallback_exports: list[str],
+        export_queries: int,
+        exclude_commodities: set[str],
+        visited_stations: set[tuple[str, str]],
+        min_profit: int,
+        leg_ly: float,
+        ship_hop_ly: float,
+        max_jumps: int,
+        max_arrival_ls: float,
+        require_large: bool,
+        allow_planetary: bool,
+        allow_player: bool,
+        allow_asteroid: bool,
+        parallel: int,
+        buy_cache: dict[tuple[str, str, str], tuple[int, int]],
+        sell_cache: dict[tuple[str, str, int], list[dict[str, Any]]],
+        export_cache: dict[str, list[str]],
+        cache_lock: threading.Lock,
+        progress: Callable[[str], None] | None = None,
+    ) -> TradeRouteLeg | None:
+        """Best outbound hop from a virtual station using known/export commodity list."""
+        def report(msg: str) -> None:
+            if progress:
+                try:
+                    progress(msg)
+                except Exception:
+                    pass
+
+        with cache_lock:
+            candidates = [
+                n for n in self._station_export_names(
+                    from_system,
+                    export_names,
+                    station=from_station,
+                    fallback=fallback_exports,
+                    export_cache=export_cache,
+                )
+                if n.strip().upper() not in exclude_commodities
+            ][:export_queries]
+        if not candidates:
+            report(f'No export candidates at {from_system}/{from_station}.')
+            return None
+
+        report(
+            f'Probing {len(candidates)} exports from {from_system}/{from_station}…'
+        )
+
+        def _probe(name: str) -> tuple[str, TradeRouteLeg | None]:
+            try:
+                buy_price, supply = self._buy_price_at_station(
+                    from_system,
+                    from_station,
+                    name,
+                    cargo,
+                    leg_ly,
+                    cache=buy_cache,
+                    cache_lock=cache_lock,
+                )
+                if buy_price <= 0:
+                    return name, None
+                amount = min(cargo, supply) if supply > 0 else cargo
+                if amount <= 0:
+                    return name, None
+                rows = self._cached_commodity_sell(
+                    from_system,
+                    name,
+                    amount,
+                    leg_ly,
+                    cache=sell_cache,
+                    cache_lock=cache_lock,
+                )
+            except Exception as e:
+                logger.warning(f'multi-hop probe {name}@{from_system}: {e}')
+                return name, None
+
+            best: TradeRouteLeg | None = None
+            for row in rows:
+                if require_large and not bool(row.get('has_large_pad')):
+                    continue
+                if (not allow_planetary) and bool(row.get('is_planetary')):
+                    continue
+                if (not allow_asteroid) and self._is_asteroid_base(row):
+                    continue
+                if (not allow_player) and self._is_player_owned(row):
+                    continue
+                loop = self._loop_from_sell_row(
+                    row,
+                    commodity=name,
+                    buy_system=from_system,
+                    buy_station=from_station,
+                    buy_price=buy_price,
+                    amount=amount,
+                    ship_hop_ly=ship_hop_ly,
+                )
+                if loop is None:
+                    continue
+                if loop.profit_per_ton < min_profit:
+                    continue
+                if max_arrival_ls > 0 and loop.arrival_ls > max_arrival_ls:
+                    continue
+                if loop.distance_ly > leg_ly + 0.05:
+                    continue
+                if loop.jumps_out > max_jumps:
+                    continue
+                dest_key = (
+                    loop.sell_system.strip().upper(),
+                    loop.sell_station.strip().upper(),
+                )
+                if dest_key in visited_stations:
+                    continue
+                leg = TradeRouteLeg.from_loop(loop)
+                if best is None or leg.total_profit > best.total_profit:
+                    best = leg
+            return name, best
+
+        best_leg: TradeRouteLeg | None = None
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            futs = [pool.submit(_probe, name) for name in candidates]
+            for fut in as_completed(futs):
+                _name, leg = fut.result()
+                if leg is None:
+                    continue
+                if best_leg is None or leg.total_profit > best_leg.total_profit:
+                    best_leg = leg
+        return best_leg
+
+    def _cached_commodity_sell(
+        self,
+        system: str,
+        commodity: str,
+        amount: int,
+        max_ly: float,
+        *,
+        cache: dict[tuple[str, str, int], list[dict[str, Any]]],
+        cache_lock: threading.Lock | None = None,
+    ) -> list[dict[str, Any]]:
+        key = (
+            (system or '').strip().upper(),
+            (commodity or '').strip().upper(),
+            int(amount),
+        )
+        if cache_lock:
+            with cache_lock:
+                if key in cache:
+                    return cache[key]
+        elif key in cache:
+            return cache[key]
+        try:
+            rows = self._commodity_sell(system, commodity, amount, max_ly) or []
+        except Exception:
+            rows = []
+        if cache_lock:
+            with cache_lock:
+                cache[key] = rows
+        else:
+            cache[key] = rows
+        return rows
+
+    def _buy_price_at_station(
+        self,
+        system: str,
+        station: str,
+        commodity: str,
+        cargo: int,
+        max_ly: float,
+        *,
+        cache: dict[tuple[str, str, str], tuple[int, int]] | None = None,
+        cache_lock: threading.Lock | None = None,
+    ) -> tuple[int, int]:
+        """Buy price + supply for commodity at a specific station."""
+        ckey = (
+            (system or '').strip().upper(),
+            (station or '').strip().upper(),
+            (commodity or '').strip().upper(),
+        )
+        if cache is not None:
+            if cache_lock:
+                with cache_lock:
+                    if ckey in cache:
+                        return cache[ckey]
+            elif ckey in cache:
+                return cache[ckey]
+        price, supply = 0, 0
+        # Ardent: direct system/commodity orders (more reliable than nearby-export match)
+        if isinstance(self.client, ArdentClient):
+            try:
+                price, supply = self.client.station_buy_price(system, station, commodity)
+            except Exception:
+                price, supply = 0, 0
+        if price <= 0:
+            try:
+                rows = self._commodity_buy(system, commodity, cargo, max_ly) or []
+            except Exception:
+                rows = []
+            for row in rows:
+                if not self._row_matches_station(row, system, station):
+                    continue
+                for m in row.get('market') or []:
+                    if (m.get('commodity') or '').upper() == commodity.upper():
+                        price = int(m.get('buy_price') or 0)
+                        supply = int(m.get('supply') or 0)
+                        break
+                if price > 0:
+                    break
+        if cache is not None:
+            if cache_lock:
+                with cache_lock:
+                    cache[ckey] = (price, supply)
+            else:
+                cache[ckey] = (price, supply)
+        return price, supply
 
     def export_waypoints(self, loop: TradeLoop, filepath: str = './waypoints/trade_loop.json') -> str:
         """Write Buy/Sell (optional return) → REPEAT waypoint JSON for EDWayPoint."""
@@ -982,4 +1562,105 @@ class TradeLoopFinder:
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
         logger.info(f'Trade loop waypoints written: {filepath}')
+        return filepath
+
+    def export_waypoints_multi(
+        self,
+        route: TradeMultiRoute,
+        filepath: str = './waypoints/trade_loop.json',
+    ) -> str:
+        """Write N-station multi-hop chain + REPEAT for Trade Loop Assist."""
+        if not route.legs:
+            raise ValueError('Multi-hop route has no legs')
+
+        def _wp(
+            system: str,
+            station: str,
+            sell: dict[str, int],
+            buy: dict[str, int],
+            comment: str,
+            *,
+            skip: bool = False,
+        ) -> dict[str, Any]:
+            return {
+                'SystemName': system,
+                'StationName': station,
+                'GalaxyBookmarkType': '',
+                'GalaxyBookmarkNumber': 0,
+                'SystemBookmarkType': 'Nav Panel OCR' if system.upper() != 'REPEAT' else '',
+                'SystemBookmarkNumber': 1 if system.upper() != 'REPEAT' else 0,
+                'SellCommodities': sell,
+                'BuyCommodities': buy,
+                'Comment': comment,
+                'UpdateCommodityCount': False,
+                'FleetCarrierTransfer': False,
+                'Skip': skip,
+                'Completed': False,
+            }
+
+        data: dict[str, Any] = {
+            'GlobalShoppingList': _wp(
+                '',
+                '',
+                {},
+                {},
+                'Multi-hop trade route generated by EDAutoGUI',
+                skip=True,
+            ),
+        }
+        # Clear nav fields on global list
+        data['GlobalShoppingList']['SystemBookmarkType'] = ''
+        data['GlobalShoppingList']['SystemBookmarkNumber'] = 0
+
+        legs = route.legs
+        # WP1: buy first commodity at origin
+        first = legs[0]
+        data['1'] = _wp(
+            first.buy_system,
+            first.buy_station,
+            {},
+            {first.commodity: int(first.amount)},
+            f'Buy {first.commodity} @ {first.buy_price} cr/t (hop 1/{len(legs)})',
+        )
+
+        # Intermediate / final sell stations
+        for i, leg in enumerate(legs):
+            wp_idx = str(i + 2)
+            sell = {leg.commodity: int(leg.amount)}
+            buy: dict[str, int] = {}
+            comment = (
+                f'Sell {leg.commodity} @ {leg.sell_price} cr/t '
+                f'(~{leg.total_profit:,} cr)'
+            )
+            if i + 1 < len(legs):
+                nxt = legs[i + 1]
+                buy = {nxt.commodity: int(nxt.amount)}
+                comment = (
+                    f'Sell {leg.commodity} @ {leg.sell_price}; '
+                    f'buy {nxt.commodity} @ {nxt.buy_price} '
+                    f'(hop {i + 2}/{len(legs)})'
+                )
+            data[wp_idx] = _wp(
+                leg.sell_system,
+                leg.sell_station,
+                sell,
+                buy,
+                comment,
+            )
+
+        repeat_idx = str(len(legs) + 2)
+        data[repeat_idx] = _wp(
+            'REPEAT',
+            '',
+            {},
+            {},
+            f'{len(legs)}-hop multi-hop chain (~{route.total_profit:,} cr)',
+        )
+        data[repeat_idx]['SystemBookmarkType'] = ''
+        data[repeat_idx]['SystemBookmarkNumber'] = 0
+
+        os.makedirs(os.path.dirname(os.path.abspath(filepath)) or '.', exist_ok=True)
+        with open(filepath, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+        logger.info(f'Multi-hop trade waypoints written: {filepath}')
         return filepath

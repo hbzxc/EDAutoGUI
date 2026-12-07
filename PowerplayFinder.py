@@ -381,7 +381,8 @@ class PowerplayFinder:
         if cargo <= 0:
             cargo = 400
         exclude = {loop.commodity}
-        tlf = TradeLoopFinder(self.ap, self.client)
+        # Use TradeMarketSource (Spansh/Ardent) — Powerplay system search stays Spansh
+        tlf = TradeLoopFinder(self.ap)
         max_dist = max(float(loop.distance_ly or 0) * 1.5, 20.0)
 
         report('Finding outbound filler trade (pickup → deliver)…')

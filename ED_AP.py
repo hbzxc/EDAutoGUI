@@ -463,16 +463,19 @@ class EDAutopilot:
             "AutolaunchGoneHits": 2,  # Consecutive OCR misses after seeing banner = ADC done
             "AutolaunchBannerGrace": 20.0,  # Seconds before fallback if banner never seen
             "SupercruiseEngageTimeout": 90.0,  # Bound MassLocked/FSD-jump boost loops
-            # Trade loop finder (Spansh)
+            # Trade loop / shopping market data (Spansh or Ardent)
+            "TradeMarketSource": "ardent",  # ardent | spansh — Trade Loops, Shopping, Powerplay fillers
             "TradeJumpRange": 0.0,  # 0 = use Loadout MaxJumpRange
             "TradeLoopDefaultJumpRange": 30.0,  # fallback if Loadout range unknown
-            "TradeLoopMaxJumps": 1,  # Max FSD jumps to sell station (1–5); still one buy→sell leg
+            "TradeLoopRouteMode": "roundtrip",  # roundtrip | multihop
+            "TradeLoopMaxHops": 3,  # Multi-hop chain length (2–5 buy→sell legs)
+            "TradeLoopMaxJumps": 1,  # Max FSD jumps per buy→sell leg (1–5)
             "TradeLoopMaxArrivalLs": 0.0,  # Max sell-station distance-to-arrival in LS (0 = no limit)
             "TradeLoopMinProfitPerTon": 1000,
             "TradeLoopResultLimit": 15,
-            "TradeLoopCommodityQueries": 10,  # How many local buyables to query on Spansh sell search
-            "TradeLoopParallelQueries": 6,  # Concurrent Spansh /commodity/sell requests
-            "TradeLoopEnrichTradeRoute": False,  # Slow polled /trade/route job; off by default
+            "TradeLoopCommodityQueries": 10,  # How many local buyables to query on sell search
+            "TradeLoopParallelQueries": 6,  # Concurrent commodity sell/buy requests
+            "TradeLoopEnrichTradeRoute": False,  # Spansh-only slow /trade/route job; off by default
             "TradeLoopEnableReturnLeg": True,  # Discover buy-at-B / sell-at-A and rank by combined profit
             "TradeLoopReturnExportsPerDest": 3,  # Max dest export commodities to probe for return
             "TradeLoopReturnDestLimit": 12,  # Max unique destinations to search for return loads
@@ -496,6 +499,18 @@ class EDAutopilot:
             "PowerplayAllowPlanetary": False,
             "PowerplayPickupSystemLimit": 12,
             "PowerplayDeliverSystemLimit": 20,
+            "PowerplayFillTradeSpace": True,
+            # Shopping list → buy stations (same TradeMarketSource as Trade Loops)
+            "ShoppingMaxJumps": 5,
+            "ShoppingDefaultJumpRange": 30.0,
+            "ShoppingMaxArrivalLs": 0.0,
+            "ShoppingRequireLargePad": False,
+            "ShoppingAllowPlanetary": False,
+            "ShoppingAllowPlayerOwned": False,
+            "ShoppingAllowAsteroidBase": False,
+            "ShoppingParallelQueries": 6,
+            "ShoppingOffersPerItem": 25,
+            "ShoppingMaxStops": 8,
         }
         # NOTE!!! When adding a new config value above, add the same after read_config() to set
         # a default value or an error will occur reading the new value!

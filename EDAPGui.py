@@ -41,6 +41,7 @@ from ED_AP import *
 from EDAPWaypointEditor import WaypointEditorTab
 from EDTradeLoopsGui import TradeLoopsTab
 from EDPowerplayGui import PowerplayTab
+from EDShoppingGui import ShoppingTab
 
 from EDlogger import logger
 from RPYLineEditor import line_editor
@@ -1379,7 +1380,7 @@ class APGui:
         self.colonize_tab.create_waypoints_tab(tab_colonize_editor)
         self.colonize_tab.frame.pack(fill="both", expand=True)
 
-        # === Trade Loops (Spansh round trips) ===
+        # === Trade Loops (Spansh/Ardent round trips) ===
         page_trade_loops = ttk.Frame(self._nb)
         page_trade_loops.grid_columnconfigure(0, weight=1)
         page_trade_loops.grid_rowconfigure(0, weight=1)
@@ -1394,6 +1395,14 @@ class APGui:
         self._nb.add(page_powerplay, text="Powerplay")
         self.powerplay_tab = PowerplayTab(page_powerplay, self.ed_ap, self)
         self.powerplay_tab.frame.pack(fill="both", expand=True)
+
+        # === Shopping (buy list → Spansh/Ardent stations) ===
+        page_shopping = ttk.Frame(self._nb)
+        page_shopping.grid_columnconfigure(0, weight=1)
+        page_shopping.grid_rowconfigure(0, weight=1)
+        self._nb.add(page_shopping, text="Shopping")
+        self.shopping_tab = ShoppingTab(page_shopping, self.ed_ap, self)
+        self.shopping_tab.frame.pack(fill="both", expand=True)
 
         # === TCE Integration ===
         page_tce_integration = ttk.Frame(self._nb)
