@@ -115,7 +115,7 @@ class TradeRouteLeg:
 
 @dataclass
 class TradeMultiRoute:
-    """Open greedy chain of buy→sell hops (no forced return to origin)."""
+    """Greedy chain of buy→sell hops (may revisit earlier stations; no forced close)."""
     legs: list[TradeRouteLeg] = field(default_factory=list)
     total_profit: int = 0
     total_ly: float = 0.0
@@ -165,7 +165,8 @@ class TradeLoopFinder:
     """Find buy→sell loops or multi-hop chains from the current market.
 
     Round-trip mode optionally discovers a return load and ranks by combined profit.
-    Multi-hop mode greedily chains outbound legs (Spansh or Ardent).
+    Multi-hop mode greedily chains outbound legs (Spansh or Ardent),
+    allowing later hops to sell back to earlier stations when profitable.
 
     Market source is `TradeMarketSource` in AP.json (`spansh` | `ardent`).
     """
@@ -1121,15 +1122,17 @@ class TradeLoopFinder:
             report(f'Extending seed {i}/{len(seeds)}: {seed.commodity}…')
             route = TradeMultiRoute(legs=[TradeRouteLeg.from_loop(seed)])
             route.recompute()
-            visited_stations = {
-                (seed.buy_system.strip().upper(), seed.buy_station.strip().upper()),
-                (seed.sell_system.strip().upper(), seed.sell_station.strip().upper()),
-            }
-            # Only block the commodity just traded (not the whole chain forever)
+            # Only block the commodity just traded (not the whole chain forever).
+            # Prior stations stay eligible — A→B→A can beat a forced new system.
             last_commodity = seed.commodity.strip().upper()
 
             while len(route.legs) < max_hops:
                 last = route.legs[-1]
+                # Never sell where we are buying this hop; revisiting earlier
+                # stations in the chain is allowed when more profitable.
+                blocked_stations = {
+                    (last.sell_system.strip().upper(), last.sell_station.strip().upper()),
+                }
                 nxt = self._best_next_multi_hop_leg(
                     from_system=last.sell_system,
                     from_station=last.sell_station,
@@ -1138,7 +1141,7 @@ class TradeLoopFinder:
                     fallback_exports=fallback_exports,
                     export_queries=export_queries,
                     exclude_commodities={last_commodity} if last_commodity else set(),
-                    visited_stations=visited_stations,
+                    blocked_stations=blocked_stations,
                     min_profit=min_profit,
                     leg_ly=leg_ly,
                     ship_hop_ly=ship_hop_ly,
@@ -1159,9 +1162,6 @@ class TradeLoopFinder:
                     break
                 route.legs.append(nxt)
                 route.recompute()
-                visited_stations.add(
-                    (nxt.sell_system.strip().upper(), nxt.sell_station.strip().upper())
-                )
                 last_commodity = nxt.commodity.strip().upper()
 
             routes.append(route)
@@ -1258,7 +1258,7 @@ class TradeLoopFinder:
         fallback_exports: list[str],
         export_queries: int,
         exclude_commodities: set[str],
-        visited_stations: set[tuple[str, str]],
+        blocked_stations: set[tuple[str, str]],
         min_profit: int,
         leg_ly: float,
         ship_hop_ly: float,
@@ -1363,7 +1363,8 @@ class TradeLoopFinder:
                     loop.sell_system.strip().upper(),
                     loop.sell_station.strip().upper(),
                 )
-                if dest_key in visited_stations:
+                # Block current buy station only; earlier stations may be better sells
+                if dest_key in blocked_stations:
                     continue
                 leg = TradeRouteLeg.from_loop(loop)
                 if best is None or leg.total_profit > best.total_profit:

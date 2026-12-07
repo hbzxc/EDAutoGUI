@@ -7,7 +7,7 @@ Use **Load from** on the tab to pick **Ardent** (default; nearby imports/exports
 **Route mode**:
 
 - **Round-trip** (default) — classic A↔B with optional return load.
-- **Multi-hop** — greedy open chain: buy→sell→buy→sell across several stations (works with Spansh or Ardent; no Spansh trade-planner job). Set **Max hops** (2–5).
+- **Multi-hop** — greedy chain: buy→sell→buy→sell across stations (works with Spansh or Ardent; no Spansh trade-planner job). Set **Max hops** (2–5). Later hops may sell back to earlier stations when that is more profitable (e.g. A→B→A).
 
 ## Flow
 
@@ -69,8 +69,8 @@ When **Trade Loop Assist** starts, it reads `Cargo.json` and resumes at the stat
 - Open the Commodities Market once before Find Loops so `Market.json` is fresh (needed for outbound buy prices and origin sell prices on the return).
 - Spansh data depends on community market updates; stale markets can fail in-game.
 - Round-trip ranking score = **combined profit / (jumps × 2)** so return loads raise a loop’s place in the list.
-- Multi-hop ranking score = **total chain profit / total jumps**; chains are open (not forced back to origin).
+- Multi-hop ranking score = **total chain profit / total jumps**; chains are not forced closed, but next-hop search may revisit prior stations if they beat a new destination (only the current buy station is blocked).
 - Multi-hop prefers routes with **≥2 hops**; if nothing extends, 1-hop seeds are shown with a warning. Spansh often omits station export lists — the planner falls back to probing seed commodities as possible next buys (Ardent can list system exports directly).
-- Multi-hop `REPEAT` flies empty from the last sell station back to WP1; that reposition is intentional so Assist can cycle the chain.
+- Multi-hop `REPEAT` flies empty from the last sell station back to WP1 when the chain does not already end there; that reposition is intentional so Assist can cycle the chain.
 - Trade Loop Assist uses current cargo to pick the next sell station on start (partial loops resume without restarting from WP1).
 - Please be polite to Spansh’s API; avoid spamming Find Loops.

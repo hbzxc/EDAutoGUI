@@ -60,7 +60,7 @@ class ShoppingTab:
         ttk.Button(btns, text='Add item', command=lambda: self._add_row(commodities)).pack(
             side='left', padx=4
         )
-        ttk.Button(btns, text='Remove selected', command=self._remove_last_row).pack(
+        ttk.Button(btns, text='Remove last', command=self._remove_last_row).pack(
             side='left', padx=4
         )
         ttk.Button(btns, text='Clear list', command=self._clear_rows).pack(side='left', padx=4)

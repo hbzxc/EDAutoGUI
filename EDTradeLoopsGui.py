@@ -513,6 +513,9 @@ class TradeLoopsTab:
         return self.routes[idx]
 
     def auto_select(self):
+        if self._busy:
+            messagebox.showinfo('Trade Loops', 'Busy — wait for Find Loops to finish.')
+            return
         if self._is_multihop():
             if not self.routes:
                 self.find_loops()
@@ -541,6 +544,9 @@ class TradeLoopsTab:
         self._apply_loop(best)
 
     def use_selected(self):
+        if self._busy:
+            messagebox.showinfo('Trade Loops', 'Busy — wait for Find Loops to finish.')
+            return
         if self._is_multihop() or self.routes:
             route = self._selected_route()
             if not route:

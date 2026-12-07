@@ -7,7 +7,6 @@
 # import cv2
 # import json
 # from pathlib import Path
-import subprocess
 import threading
 from typing import TypedDict
 
@@ -59,21 +58,37 @@ Ideas taken from:  https://github.com/skai2/EDAutopilot
     Home - Start FSD Assist
     INS  - Start SC Assist
     PG UP - Start Robigo Assist
-    End - Terminate any ongoing assist (FSD, SC, AFK)
+    End - Terminate any ongoing assist
 
 Author: sumzer0@yahoo.com
 """
 
 # ---------------------------------------------------------------------------
-# must be updated with a new release so that the update check works properly!
-# contains the names of the release.
 EDAP_VERSION = "V1.9.3"
-# depending on how release versions are best marked you could also change it to the release tag, see function check_update.
 # ---------------------------------------------------------------------------
 
 FORM_TYPE_CHECKBOX = 0
 FORM_TYPE_SPINBOX = 1
 FORM_TYPE_ENTRY = 2
+
+# Assists that disable each other while one is running (Main + Debug/Test).
+MAIN_ASSIST_FIELDS = (
+    'FSD Route Assist',
+    'Supercruise Assist',
+    'Waypoint Assist',
+    'Trade Loop Assist',
+    'Powerplay Reinforce Assist',
+    'Robigo Assist',
+    'AFK Combat Assist',
+    'DSS Assist',
+)
+DEBUG_ASSIST_FIELDS = (
+    'Single Waypoint Assist',
+    'Dock Assist',
+    'Buy Commodities Test',
+    'Sell Commodities Test',
+)
+ALL_ASSIST_FIELDS = MAIN_ASSIST_FIELDS + DEBUG_ASSIST_FIELDS
 
 
 def str_to_float(input_str: str) -> float:
@@ -195,6 +210,7 @@ class APGui:
         self.TL_A_running = False
         self.PP_A_running = False
         self.RO_A_running = False
+        self.AFK_A_running = False
         self.DSS_A_running = False
         self.SWP_A_running = False
         self.DOCK_A_running = False
@@ -277,10 +293,6 @@ class APGui:
         # Hotkeys
         self.setup_hotkeys()
 
-        # git fetch can take seconds — run in background while still using log_buffer
-        # (before gui_loaded) so Tk Listbox is not touched from this worker thread.
-        threading.Thread(target=self.check_updates, name='EDAP-UpdateCheck', daemon=True).start()
-
         sleep(0.25)  # Added because the custom tkinter takes longer to load? Without, you occasionally get errors
         # that the main thread is not in main loop.
         self.ed_ap.gui_loaded = True
@@ -303,11 +315,23 @@ class APGui:
         keyboard.remove_all_hotkeys()
 
         if self.ed_ap.config['HotkeysEnable']:
-            # Add the desired hotkeys
-            keyboard.add_hotkey(self.ed_ap.config['HotKey_StopAllAssists'], self.stop_all_assists)
-            keyboard.add_hotkey(self.ed_ap.config['HotKey_StartFSD'], self.callback, args=('fsd_start', None))
-            keyboard.add_hotkey(self.ed_ap.config['HotKey_StartSC'], self.callback, args=('sc_start', None))
-            keyboard.add_hotkey(self.ed_ap.config['HotKey_StartRobigo'], self.callback, args=('robigo_start', None))
+            # keyboard lib fires on its own thread — always marshal onto Tk
+            keyboard.add_hotkey(
+                self.ed_ap.config['HotKey_StopAllAssists'],
+                lambda: self.root.after(0, self.stop_all_assists),
+            )
+            keyboard.add_hotkey(
+                self.ed_ap.config['HotKey_StartFSD'],
+                lambda: self.root.after(0, lambda: self.callback('fsd_start', None)),
+            )
+            keyboard.add_hotkey(
+                self.ed_ap.config['HotKey_StartSC'],
+                lambda: self.root.after(0, lambda: self.callback('sc_start', None)),
+            )
+            keyboard.add_hotkey(
+                self.ed_ap.config['HotKey_StartRobigo'],
+                lambda: self.root.after(0, lambda: self.callback('robigo_start', None)),
+            )
 
             # TODO - Enable these to allow pips to be controlled by EDAP when using the defined keys (tbd).
             # keyboard.add_hotkey('up', self.callback, args=('up', None))
@@ -315,8 +339,29 @@ class APGui:
             # keyboard.add_hotkey('left', self.callback, args=('left', None))
             # keyboard.add_hotkey('right', self.callback, args=('right', None))
 
+    def _set_peer_assists_state(self, active_field: str, *, enabled: bool):
+        """Enable/disable every other assist checkbox while one assist runs."""
+        state = 'active' if enabled else 'disabled'
+        for name in ALL_ASSIST_FIELDS:
+            if name == active_field:
+                continue
+            ck = self.lab_ck.get(name)
+            if ck is not None:
+                ck.config(state=state)
+
+    def _enable_all_assist_checkboxes(self):
+        for name in ALL_ASSIST_FIELDS:
+            ck = self.lab_ck.get(name)
+            if ck is not None:
+                ck.config(state='active')
+
     # callback from the EDAP, to configure GUI items
     def callback(self, msg, body=None):
+        # AP / hotkey / worker threads must not touch Tk widgets directly
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, lambda m=msg, b=body: self.callback(m, b))
+            return
+
         if msg == 'log':
             self.log_msg(body)
         elif msg == 'log+vce':
@@ -393,46 +438,7 @@ class APGui:
 
         elif msg == 'stop_all_assists':
             logger.debug("Detected 'stop_all_assists' callback msg")
-
-            self.checkboxvar['FSD Route Assist'].set(0)
-            self.check_cb('FSD Route Assist')
-
-            self.checkboxvar['Supercruise Assist'].set(0)
-            self.check_cb('Supercruise Assist')
-
-            self.checkboxvar['Waypoint Assist'].set(0)
-            self.check_cb('Waypoint Assist')
-
-            if 'Trade Loop Assist' in self.checkboxvar:
-                self.checkboxvar['Trade Loop Assist'].set(0)
-                self.check_cb('Trade Loop Assist')
-
-            if 'Powerplay Reinforce Assist' in self.checkboxvar:
-                self.checkboxvar['Powerplay Reinforce Assist'].set(0)
-                self.check_cb('Powerplay Reinforce Assist')
-
-            self.checkboxvar['Robigo Assist'].set(0)
-            self.check_cb('Robigo Assist')
-
-            self.checkboxvar['AFK Combat Assist'].set(0)
-            self.check_cb('AFK Combat Assist')
-
-            self.checkboxvar['DSS Assist'].set(0)
-            self.check_cb('DSS Assist')
-
-            self.checkboxvar['Single Waypoint Assist'].set(0)
-            self.check_cb('Single Waypoint Assist')
-
-            self.checkboxvar['Dock Assist'].set(0)
-            self.check_cb('Dock Assist')
-
-            if 'Buy Commodities Test' in self.checkboxvar:
-                self.checkboxvar['Buy Commodities Test'].set(0)
-                self.check_cb('Buy Commodities Test')
-
-            if 'Sell Commodities Test' in self.checkboxvar:
-                self.checkboxvar['Sell Commodities Test'].set(0)
-                self.check_cb('Sell Commodities Test')
+            self._stop_all_assists_ui()
 
         elif msg == 'jumpcount':
             self.update_jumpcount(body)
@@ -488,11 +494,22 @@ class APGui:
 
     def close_window(self):
         logger.debug("Entered: close_window")
-        self.stop_fsd()
-        self.stop_sc()
+        try:
+            self._stop_all_assists_ui()
+        except Exception:
+            logger.exception('close_window: stop_all failed')
         self.ed_ap.quit()
         sleep(0.1)
         self.root.destroy()
+
+    def _stop_all_assists_ui(self):
+        """Clear every assist checkbox and run check_cb so AP threads interrupt."""
+        for name in ALL_ASSIST_FIELDS:
+            if name not in self.checkboxvar:
+                continue
+            self.checkboxvar[name].set(0)
+            self.check_cb(name)
+        self._enable_all_assist_checkboxes()
 
     # this routine is to stop any current autopilot activity
     def stop_all_assists(self):
@@ -550,13 +567,7 @@ class APGui:
             self.TL_A_running = False
             self.checkboxvar['Trade Loop Assist'].set(0)
             # Peers were disabled before start; restore them
-            for name in (
-                'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
-                'AFK Combat Assist', 'Robigo Assist', 'DSS Assist',
-                'Powerplay Reinforce Assist',
-            ):
-                if name in self.lab_ck:
-                    self.lab_ck[name].config(state='active')
+            self._enable_all_assist_checkboxes()
             return
         if hasattr(self, 'waypoint_editor_tab') and self.waypoint_editor_tab:
             try:
@@ -581,12 +592,7 @@ class APGui:
         if not self.ed_ap.ensure_powerplay_reinforce_waypoints():
             self.PP_A_running = False
             self.checkboxvar['Powerplay Reinforce Assist'].set(0)
-            for name in (
-                'FSD Route Assist', 'Supercruise Assist', 'Waypoint Assist',
-                'Trade Loop Assist', 'AFK Combat Assist', 'Robigo Assist', 'DSS Assist',
-            ):
-                if name in self.lab_ck:
-                    self.lab_ck[name].config(state='active')
+            self._enable_all_assist_checkboxes()
             return
         if hasattr(self, 'waypoint_editor_tab') and self.waypoint_editor_tab:
             try:
@@ -767,59 +773,6 @@ class APGui:
     def about(self):
         webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui")
 
-    def check_for_updates(self, repo_path):
-        try:
-            # Fetch the latest changes from the remote repository
-            subprocess.run(["git", "fetch"], cwd=repo_path, check=True, capture_output=True)
-
-            # Get the current commit hash of the local repository
-            local_hash = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_path, capture_output=True, text=True,
-                                        check=True).stdout.strip()
-
-            # Get the commit hash of the remote repository
-            remote_hash = subprocess.run(["git", "rev-parse", "origin/HEAD"], cwd=repo_path, capture_output=True,
-                                         text=True, check=True).stdout.strip()
-
-            # Compare the commit hashes
-            if local_hash != remote_hash:
-                print("The repository has been updated. Please clone it again to get the latest version.")
-                return True
-            else:
-                print("The repository is up to date.")
-                return False
-
-        except subprocess.CalledProcessError as e:
-            print(f"Error checking for updates: {e}")
-            return False
-        except FileNotFoundError:
-            print("Git command not found. Please ensure Git is installed and in your system's PATH.")
-            return False
-
-    def check_updates(self):
-        # response = requests.get("https://api.github.com/repos/SumZer0-git/EDAPGui/releases/latest")
-        # if EDAP_VERSION != response.json()["name"]:
-        #     mb = messagebox.askokcancel("Update Check", "A new release version is available. Download now?")
-        #     if mb == True:
-        #         webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/releases/latest")
-
-        # Example usage:
-        # repo_path = "/path/to/your/local/repo"
-        repo_path = "./"
-        updates_available = self.check_for_updates(repo_path)
-
-        if updates_available:
-            # Optionally, provide further instructions or automate the cloning process
-            self.log_msg("=====================================================")
-            self.log_msg("========== An update to EDAP is available ===========")
-            self.log_msg("==== Click 'Check for Updates' on the Debug tab, ====")
-            self.log_msg("====== or go directly to the EDAP Github page =======")
-            self.log_msg("=====================================================")
-
-            # print("You can use the following command to clone the repository again:")
-            # print("git clone <repository_url> <new_directory_name>")
-        else:
-            self.log_msg("You have the latest version of EDAP!")
-
     def on_throttle_select(self, event):
         # The actual logi cis done on the edit curve buttons.
         pass
@@ -849,8 +802,8 @@ class APGui:
                 self.msgList.insert(tk.END, message)
                 self.msgList.yview(tk.END)
                 logger.info(msg)
-        except:
-            # Store message in queue
+        except Exception:
+            # Tk not ready / wrong thread — queue for later
             self.log_buffer.put(message)
             logger.info(msg)
 
@@ -945,23 +898,24 @@ class APGui:
         # Determine the active Tab
         tab_text = self._nb.tab(self._nb.select(), "text")
 
-        if tab_text == "Main":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Main.md")
-        elif tab_text == "Settings":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Settings.md")
-        elif tab_text == "Debug/Test":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/DebugTest.md")
-        elif tab_text == "Calibration":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Calibration.md")
-        elif tab_text == "Waypoints":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/WaypointEditor.md")
-        elif tab_text == "Colonization":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/ColonizationEditor.md")
-        elif tab_text == "TCE":
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/TCE.md")
+        help_urls = {
+            "Main": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Main.md",
+            "Settings": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Settings.md",
+            "Debug/Test": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/DebugTest.md",
+            "Calibration": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Calibration.md",
+            "Waypoints": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/WaypointEditor.md",
+            "Colonization": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/ColonizationEditor.md",
+            "Trade Loops": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/TradeLoops.md",
+            "Powerplay": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Powerplay.md",
+            "Shopping": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Shopping.md",
+            "TCE": "https://github.com/SumZer0-git/EDAPGui/blob/main/docs/TCE.md",
+        }
+        url = help_urls.get(tab_text)
+        if url:
+            webbrowser.open_new(url)
         else:
             messagebox.showwarning("Warning", f"No match for tab text '{tab_text}'. Please report to developers.")
-            webbrowser.open_new("https://github.com/SumZer0-git/EDAPGui/blob/main/docs/Main.md")
+            webbrowser.open_new(help_urls["Main"])
 
 
     def entry_update(self, event):
@@ -1002,198 +956,125 @@ class APGui:
 
             # Process config[] settings to update classes as necessary
             self.ed_ap.process_config_settings()
-        except:
+        except (ValueError, TypeError, tk.TclError, KeyError):
             messagebox.showinfo("Exception", "Invalid float entered")
 
     def check_cb(self, field):
-        """ Check checkbox
-            ckbox.state:(ACTIVE | DISABLED)
-            ('FSD Route Assist', 'Supercruise Assist', 'Enable Voice', 'Enable CV View')
-        """
-        # print("got event:",  checkboxvar['FSD Route Assist'].get(), " ", str(FSD_A_running))
+        """Handle assist / settings checkbox changes."""
         if field == 'FSD Route Assist':
-            if self.checkboxvar['FSD Route Assist'].get() == 1 and self.FSD_A_running == False:
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+            if self.checkboxvar['FSD Route Assist'].get() == 1 and not self.FSD_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_fsd()
-
-            elif self.checkboxvar['FSD Route Assist'].get() == 0 and self.FSD_A_running == True:
+            elif self.checkboxvar['FSD Route Assist'].get() == 0 and self.FSD_A_running:
                 self.stop_fsd()
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'Supercruise Assist':
-            if self.checkboxvar['Supercruise Assist'].get() == 1 and self.SC_A_running == False:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+        elif field == 'Supercruise Assist':
+            if self.checkboxvar['Supercruise Assist'].get() == 1 and not self.SC_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_sc()
-
-            elif self.checkboxvar['Supercruise Assist'].get() == 0 and self.SC_A_running == True:
+            elif self.checkboxvar['Supercruise Assist'].get() == 0 and self.SC_A_running:
                 self.stop_sc()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'Waypoint Assist':
-            if self.checkboxvar['Waypoint Assist'].get() == 1 and self.WP_A_running == False:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+        elif field == 'Waypoint Assist':
+            if self.checkboxvar['Waypoint Assist'].get() == 1 and not self.WP_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_waypoint()
-
-            elif self.checkboxvar['Waypoint Assist'].get() == 0 and self.WP_A_running == True:
+            elif self.checkboxvar['Waypoint Assist'].get() == 0 and self.WP_A_running:
                 self.stop_waypoint()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'Trade Loop Assist':
-            if self.checkboxvar['Trade Loop Assist'].get() == 1 and self.TL_A_running == False:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+        elif field == 'Trade Loop Assist':
+            if self.checkboxvar['Trade Loop Assist'].get() == 1 and not self.TL_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_trade_loop()
-
-            elif self.checkboxvar['Trade Loop Assist'].get() == 0 and self.TL_A_running == True:
+            elif self.checkboxvar['Trade Loop Assist'].get() == 0 and self.TL_A_running:
                 self.stop_trade_loop()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'Powerplay Reinforce Assist':
-            if self.checkboxvar['Powerplay Reinforce Assist'].get() == 1 and self.PP_A_running == False:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
+        elif field == 'Powerplay Reinforce Assist':
+            if self.checkboxvar['Powerplay Reinforce Assist'].get() == 1 and not self.PP_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_powerplay_reinforce()
-
-            elif self.checkboxvar['Powerplay Reinforce Assist'].get() == 0 and self.PP_A_running == True:
+            elif self.checkboxvar['Powerplay Reinforce Assist'].get() == 0 and self.PP_A_running:
                 self.stop_powerplay_reinforce()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'Robigo Assist':
-            if self.checkboxvar['Robigo Assist'].get() == 1 and self.RO_A_running == False:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+        elif field == 'Robigo Assist':
+            if self.checkboxvar['Robigo Assist'].get() == 1 and not self.RO_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_robigo()
-
-            elif self.checkboxvar['Robigo Assist'].get() == 0 and self.RO_A_running == True:
+            elif self.checkboxvar['Robigo Assist'].get() == 0 and self.RO_A_running:
                 self.stop_robigo()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'AFK Combat Assist':
-            if self.checkboxvar['AFK Combat Assist'].get() == 1:
+        elif field == 'AFK Combat Assist':
+            if self.checkboxvar['AFK Combat Assist'].get() == 1 and not self.AFK_A_running:
+                self.AFK_A_running = True
                 self.ed_ap.set_afk_combat_assist(True)
                 self.log_msg("AFK Combat Assist start")
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                self.lab_ck['DSS Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
-
-            elif self.checkboxvar['AFK Combat Assist'].get() == 0:
+                self._set_peer_assists_state(field, enabled=False)
+            elif self.checkboxvar['AFK Combat Assist'].get() == 0 and self.AFK_A_running:
+                self.AFK_A_running = False
                 self.ed_ap.set_afk_combat_assist(False)
                 self.log_msg("AFK Combat Assist stop")
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                self.lab_ck['DSS Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self.update_statusline("Idle")
+                self._set_peer_assists_state(field, enabled=True)
 
-        if field == 'DSS Assist':
-            if self.checkboxvar['DSS Assist'].get() == 1:
-                self.lab_ck['FSD Route Assist'].config(state='disabled')
-                self.lab_ck['AFK Combat Assist'].config(state='disabled')
-                self.lab_ck['Supercruise Assist'].config(state='disabled')
-                self.lab_ck['Waypoint Assist'].config(state='disabled')
-                self.lab_ck['Trade Loop Assist'].config(state='disabled')
-                self.lab_ck['Robigo Assist'].config(state='disabled')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='disabled')
+        elif field == 'DSS Assist':
+            if self.checkboxvar['DSS Assist'].get() == 1 and not self.DSS_A_running:
+                self._set_peer_assists_state(field, enabled=False)
                 self.start_dss()
-
-            elif self.checkboxvar['DSS Assist'].get() == 0:
+            elif self.checkboxvar['DSS Assist'].get() == 0 and self.DSS_A_running:
                 self.stop_dss()
-                self.lab_ck['FSD Route Assist'].config(state='active')
-                self.lab_ck['Supercruise Assist'].config(state='active')
-                self.lab_ck['AFK Combat Assist'].config(state='active')
-                self.lab_ck['Waypoint Assist'].config(state='active')
-                self.lab_ck['Trade Loop Assist'].config(state='active')
-                self.lab_ck['Robigo Assist'].config(state='active')
-                if 'Powerplay Reinforce Assist' in self.lab_ck:
-                    self.lab_ck['Powerplay Reinforce Assist'].config(state='active')
+                self._set_peer_assists_state(field, enabled=True)
+
+        elif field == 'Single Waypoint Assist':
+            if self.checkboxvar['Single Waypoint Assist'].get() == 1 and not self.SWP_A_running:
+                self._set_peer_assists_state(field, enabled=False)
+                self.start_single_waypoint_assist()
+                if not self.SWP_A_running:
+                    # Start aborted (empty system/station) — restore peers
+                    self.checkboxvar[field].set(0)
+                    self._set_peer_assists_state(field, enabled=True)
+            elif self.checkboxvar['Single Waypoint Assist'].get() == 0 and self.SWP_A_running:
+                self.stop_single_waypoint_assist()
+                self._set_peer_assists_state(field, enabled=True)
+
+        elif field == 'Dock Assist':
+            if self.checkboxvar['Dock Assist'].get() == 1 and not self.DOCK_A_running:
+                self._set_peer_assists_state(field, enabled=False)
+                self.start_dock_assist()
+            elif self.checkboxvar['Dock Assist'].get() == 0 and self.DOCK_A_running:
+                self.stop_dock_assist()
+                self._set_peer_assists_state(field, enabled=True)
+
+        elif field == 'Buy Commodities Test':
+            if self.checkboxvar['Buy Commodities Test'].get() == 1 and not self.BUY_A_running:
+                self._set_peer_assists_state(field, enabled=False)
+                self.start_buy_commodities_assist()
+                if not self.BUY_A_running:
+                    self.checkboxvar[field].set(0)
+                    self._set_peer_assists_state(field, enabled=True)
+            elif self.checkboxvar['Buy Commodities Test'].get() == 0 and self.BUY_A_running:
+                self.stop_buy_commodities_assist()
+                self._set_peer_assists_state(field, enabled=True)
+
+        elif field == 'Sell Commodities Test':
+            if self.checkboxvar['Sell Commodities Test'].get() == 1 and not self.SELL_A_running:
+                self._set_peer_assists_state(field, enabled=False)
+                self.start_sell_commodities_assist()
+                if not self.SELL_A_running:
+                    self.checkboxvar[field].set(0)
+                    self._set_peer_assists_state(field, enabled=True)
+            elif self.checkboxvar['Sell Commodities Test'].get() == 0 and self.SELL_A_running:
+                self.stop_sell_commodities_assist()
+                self._set_peer_assists_state(field, enabled=True)
+
+        # Settings / debug toggles — skip re-applying on every assist click
+        if field in ALL_ASSIST_FIELDS:
+            return
 
         if self.checkboxvar['Enable Randomness'].get():
             self.ed_ap.set_randomness(True)
@@ -1227,55 +1108,33 @@ class APGui:
         else:
             self.ed_ap.set_fss_scan(False)
 
-        if self.checkboxvar['Enable CV View'].get() == 1:
-            self.cv_view = True
-            x = self.root.winfo_x() + self.root.winfo_width() + 4
-            y = self.root.winfo_y()
-            self.ed_ap.set_cv_view(True, x, y)
-        else:
-            self.cv_view = False
-            self.ed_ap.set_cv_view(False)
+        if 'Enable CV View' in self.checkboxvar:
+            if self.checkboxvar['Enable CV View'].get() == 1:
+                self.cv_view = True
+                x = self.root.winfo_x() + self.root.winfo_width() + 4
+                y = self.root.winfo_y()
+                self.ed_ap.set_cv_view(True, x, y)
+            else:
+                self.cv_view = False
+                self.ed_ap.set_cv_view(False)
 
-        self.ed_ap.config['DSSButton'] = self.radiobuttonvar['dss_button'].get()
+        if 'dss_button' in self.radiobuttonvar:
+            self.ed_ap.config['DSSButton'] = self.radiobuttonvar['dss_button'].get()
 
-        if self.radiobuttonvar['debug_mode'].get() == "Error":
-            self.ed_ap.set_log_error(True)
-        elif self.radiobuttonvar['debug_mode'].get() == "Debug":
-            self.ed_ap.set_log_debug(True)
-        elif self.radiobuttonvar['debug_mode'].get() == "Info":
-            self.ed_ap.set_log_info(True)
-
-        if field == 'Single Waypoint Assist':
-            if self.checkboxvar['Single Waypoint Assist'].get() == 1 and self.SWP_A_running == False:
-                self.start_single_waypoint_assist()
-            elif self.checkboxvar['Single Waypoint Assist'].get() == 0 and self.SWP_A_running == True:
-                self.stop_single_waypoint_assist()
-
-        if field == 'Dock Assist':
-            if self.checkboxvar['Dock Assist'].get() == 1 and self.DOCK_A_running == False:
-                self.start_dock_assist()
-            elif self.checkboxvar['Dock Assist'].get() == 0 and self.DOCK_A_running == True:
-                self.stop_dock_assist()
-
-        if field == 'Buy Commodities Test':
-            if self.checkboxvar['Buy Commodities Test'].get() == 1 and self.BUY_A_running == False:
-                self.start_buy_commodities_assist()
-            elif self.checkboxvar['Buy Commodities Test'].get() == 0 and self.BUY_A_running == True:
-                self.stop_buy_commodities_assist()
-
-        if field == 'Sell Commodities Test':
-            if self.checkboxvar['Sell Commodities Test'].get() == 1 and self.SELL_A_running == False:
-                self.start_sell_commodities_assist()
-            elif self.checkboxvar['Sell Commodities Test'].get() == 0 and self.SELL_A_running == True:
-                self.stop_sell_commodities_assist()
+        if 'debug_mode' in self.radiobuttonvar:
+            mode = self.radiobuttonvar['debug_mode'].get()
+            if mode == "Error":
+                self.ed_ap.set_log_error(True)
+            elif mode == "Debug":
+                self.ed_ap.set_log_debug(True)
+            elif mode == "Info":
+                self.ed_ap.set_log_info(True)
 
         if field == 'Debug Overlay':
-            if self.checkboxvar['Debug Overlay'].get():
-                self.ed_ap.debug_overlay = True
-            else:
-                self.ed_ap.debug_overlay = False
+            self.ed_ap.debug_overlay = bool(self.checkboxvar['Debug Overlay'].get())
 
-        self.ed_ap.config['AFKCombat_AttackAtWill'] = self.checkboxvar['AFKCombat AttackAtWill'].get()
+        if 'AFKCombat AttackAtWill' in self.checkboxvar:
+            self.ed_ap.config['AFKCombat_AttackAtWill'] = self.checkboxvar['AFKCombat AttackAtWill'].get()
 
         if field == 'Enable Hotkeys':
             self.ed_ap.config['HotkeysEnable'] = self.checkboxvar['Enable Hotkeys'].get()
@@ -1596,14 +1455,12 @@ class APGui:
         # Help Actions
         blk_help_actions = ttk.LabelFrame(page2, text="Help Actions", padding=(10, 5))
         blk_help_actions.grid(row=0, column=1, padx=10, pady=5, sticky="NSEW")
-        btn_check_updates = ttk.Button(blk_help_actions, text="Check for Updates", command=self.check_updates)
-        btn_check_updates.grid(row=0, column=0, padx=2, pady=2, sticky=tk.W)
         btn_view_changelog = ttk.Button(blk_help_actions, text="View Changelog", command=self.open_changelog)
-        btn_view_changelog.grid(row=1, column=0, padx=2, pady=2, sticky=tk.W)
+        btn_view_changelog.grid(row=0, column=0, padx=2, pady=2, sticky=tk.W)
         btn_join_discord = ttk.Button(blk_help_actions, text="Join Discord", command=self.open_discord)
-        btn_join_discord.grid(row=2, column=0, padx=2, pady=2, sticky=tk.W)
+        btn_join_discord.grid(row=1, column=0, padx=2, pady=2, sticky=tk.W)
         btn_about = ttk.Button(blk_help_actions, text="About", command=self.about)
-        btn_about.grid(row=3, column=0, padx=2, pady=2, sticky=tk.W)
+        btn_about.grid(row=2, column=0, padx=2, pady=2, sticky=tk.W)
 
         # # debug block
         # blk_debug = ttk.Frame(page2)
@@ -1639,6 +1496,7 @@ class APGui:
         txt_station.grid(row=1, column=1, padx=2, pady=2, columnspan=1, sticky="NSEW")
         self.checkboxvar['Single Waypoint Assist'] = tk.BooleanVar()
         cb_single_waypoint = ttk.Checkbutton(blk_single_waypoint_asst, text='Single Waypoint Assist', variable=self.checkboxvar['Single Waypoint Assist'], command=(lambda field='Single Waypoint Assist': self.check_cb(field)))
+        self.lab_ck['Single Waypoint Assist'] = cb_single_waypoint
         cb_single_waypoint.grid(row=2, column=0, padx=2, pady=2, columnspan=2, sticky="NSEW")
 
         # Dock procedure test (docking only)

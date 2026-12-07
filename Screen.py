@@ -286,22 +286,33 @@ class Screen:
         return image
         
     def get_screen_rect_pct(self, rect):
-        """ Grabs a screenshot and returns the selected region as an image.
+        """ Grabs a screenshot and returns the selected region as an image (RGB).
         @param rect: A rect array ([L, T, R, B]) in percent (0.0 - 1.0)
         @return: An image defined by the region, or None if capture failed.
         """
         if self.using_screen:
             abs_rect = self.screen_rect_to_abs(rect)
-            image = self.get_screen(abs_rect[0], abs_rect[1], abs_rect[2], abs_rect[3])
-            if image is None:
-                return None
-            # TODO delete this line when COLOR_RGB2BGR is removed from get_screen()
+            # One grab + one BGRA→RGB convert (avoids get_screen rgb dance then BGR2RGB)
+            monitor = {
+                "top": self.mon["top"] + int(abs_rect[1]),
+                "left": self.mon["left"] + int(abs_rect[0]),
+                "width": int(abs_rect[2] - abs_rect[0]),
+                "height": int(abs_rect[3] - abs_rect[1]),
+                "mon": self.monitor_number,
+            }
             try:
-                image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            except cv2.error as e:
-                self._warn_capture_failure(f"cv2.cvtColor (BGR2RGB) failed: {e}")
+                image = array(self.mss.grab(monitor))
+            except Exception as e:
+                self._warn_capture_failure(f"mss.grab() raised {type(e).__name__}: {e}")
                 return None
-            return image
+            if image is None or image.size == 0 or image.shape[0] == 0 or image.shape[1] == 0:
+                self._warn_capture_failure("mss.grab() returned an empty image for region capture.")
+                return None
+            try:
+                return cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
+            except cv2.error as e:
+                self._warn_capture_failure(f"cv2.cvtColor (BGRA2RGB) failed: {e}")
+                return None
         else:
             if self._screen_image is None:
                 return None
@@ -332,19 +343,32 @@ class Screen:
         return q
 
     def get_screen_full(self):
-        """ Grabs a full screenshot and returns the image, or None if capture failed.
+        """ Grabs a full screenshot (RGB) and returns the image, or None if capture failed.
         """
         if self.using_screen:
-            image = self.get_screen(0, 0, self.screen_width, self.screen_height)
-            if image is None:
-                return None
-            # TODO delete this line when COLOR_RGB2BGR is removed from get_screen()
+            monitor = {
+                "top": self.mon["top"],
+                "left": self.mon["left"],
+                "width": int(self.screen_width),
+                "height": int(self.screen_height),
+                "mon": self.monitor_number,
+            }
             try:
-                image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            except cv2.error as e:
-                self._warn_capture_failure(f"cv2.cvtColor (BGR2RGB) failed: {e}")
+                image = array(self.mss.grab(monitor))
+            except Exception as e:
+                self._warn_capture_failure(f"mss.grab() raised {type(e).__name__}: {e}")
                 return None
-            return image
+            if image is None or image.size == 0 or image.shape[0] == 0 or image.shape[1] == 0:
+                self._warn_capture_failure(
+                    "mss.grab() returned an empty image. Most likely cause: Elite Dangerous is running "
+                    "in exclusive 'Fullscreen' mode (set Display Mode to 'Borderless')."
+                )
+                return None
+            try:
+                return cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
+            except cv2.error as e:
+                self._warn_capture_failure(f"cv2.cvtColor (BGRA2RGB) failed: {e}")
+                return None
         else:
             if self._screen_image is None:
                 return None

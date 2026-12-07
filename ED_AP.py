@@ -130,6 +130,7 @@ class EDAutopilot:
         self._interdiction_needs_resume = False  # main loops should re-align after BG escape
         # Only trust journal Interdicted after Status BeingInterdicted was seen this session
         self._interdiction_pull_seen = False
+        self._interdiction_abort = False  # set when assist stops; escape loops exit early
         self._single_waypoint_station = None
         self._single_waypoint_system = None
         self._prev_star_system = None
@@ -261,6 +262,7 @@ class EDAutopilot:
         # Overlay vars
         self.ap_state = "Idle"
         self.fss_detected = "nothing found"
+        self._overlay_last_snapshot = None  # skip paint when status text unchanged
 
         # Initialize the Overlay class
         self.overlay = Overlay("", elite=1)
@@ -532,6 +534,12 @@ class EDAutopilot:
             for key, val in defaults.items():
                 if key not in cnf:
                     cnf[key] = val
+            # Accept corrected spelling; keep legacy key as source of truth for writers
+            if 'FuelThresholdAbortAP' in cnf and 'FuelThreasholdAbortAP' not in cnf:
+                cnf['FuelThreasholdAbortAP'] = cnf['FuelThresholdAbortAP']
+            elif 'FuelThresholdAbortAP' in cnf:
+                # Prefer explicit corrected value when both present
+                cnf['FuelThreasholdAbortAP'] = cnf['FuelThresholdAbortAP']
             self.config = cnf
             logger.debug("read AP json:" + str(cnf))
         else:
@@ -689,34 +697,56 @@ class EDAutopilot:
 
     def update_overlay(self):
         """ Draw the overlay data on the ED Window """
-        if self.config['OverlayTextEnable']:
-            ap_mode = self._current_ap_mode()
-            ap_status = self.ap_state
-            if getattr(self, '_interdiction_handling', False):
-                ap_status = "Escaping interdiction"
+        if not self.config.get('OverlayTextEnable'):
+            return
 
-            ship_state = self.jn.ship_state()['status']
-            if ship_state is None:
-                ship_state = '<init>'
+        ap_mode = self._current_ap_mode()
+        ap_status = self.ap_state
+        if getattr(self, '_interdiction_handling', False):
+            ap_status = "Escaping interdiction"
 
-            sclass = self.jn.ship_state()['star_class']
-            if sclass is None:
-                sclass = "<init>"
+        ship_state = self.jn.ship_state()['status']
+        if ship_state is None:
+            ship_state = '<init>'
 
-            location = self.jn.ship_state()['location']
-            if location is None:
-                location = "<init>"
-            # Bright amber so mode/status stay readable on dark ED HUD
-            color = (255, 180, 40)
-            self.overlay.overlay_text('1', "AP MODE: "+ap_mode, 1, 1, color, -1)
-            self.overlay.overlay_text('2', "AP STATUS: "+ap_status, 2, 1, color, -1)
-            self.overlay.overlay_text('3', "SHIP STATUS: "+ship_state, 3, 1, color, -1)
-            self.overlay.overlay_text('4', "CURRENT SYSTEM: "+location+", "+sclass, 4, 1, color, -1)
-            self.overlay.overlay_text('5', "JUMPS: {} of {}".format(self.jump_cnt, self.total_jumps), 5, 1, color, -1)
-            self.overlay.overlay_text('6', "ETA (to System): "+self._str_eta, 6, 1, color, -1)
-            if self.config["ElwScannerEnable"]:
-                self.overlay.overlay_text('7', "ELW SCANNER: "+self.fss_detected, 7, 1, color, -1)
-            self.overlay.overlay_paint()
+        sclass = self.jn.ship_state()['star_class']
+        if sclass is None:
+            sclass = "<init>"
+
+        location = self.jn.ship_state()['location']
+        if location is None:
+            location = "<init>"
+
+        elw_line = None
+        if self.config.get("ElwScannerEnable"):
+            elw_line = self.fss_detected
+
+        snapshot = (
+            ap_mode,
+            ap_status,
+            ship_state,
+            location,
+            sclass,
+            self.jump_cnt,
+            self.total_jumps,
+            self._str_eta,
+            elw_line,
+        )
+        if snapshot == getattr(self, '_overlay_last_snapshot', None):
+            return
+        self._overlay_last_snapshot = snapshot
+
+        # Bright amber so mode/status stay readable on dark ED HUD
+        color = (255, 180, 40)
+        self.overlay.overlay_text('1', "AP MODE: "+ap_mode, 1, 1, color, -1)
+        self.overlay.overlay_text('2', "AP STATUS: "+ap_status, 2, 1, color, -1)
+        self.overlay.overlay_text('3', "SHIP STATUS: "+ship_state, 3, 1, color, -1)
+        self.overlay.overlay_text('4', "CURRENT SYSTEM: "+location+", "+sclass, 4, 1, color, -1)
+        self.overlay.overlay_text('5', "JUMPS: {} of {}".format(self.jump_cnt, self.total_jumps), 5, 1, color, -1)
+        self.overlay.overlay_text('6', "ETA (to System): "+self._str_eta, 6, 1, color, -1)
+        if elw_line is not None:
+            self.overlay.overlay_text('7', "ELW SCANNER: "+elw_line, 7, 1, color, -1)
+        self.overlay.overlay_paint()
 
     def update_ap_status(self, txt):
         self.ap_state = txt
@@ -1063,6 +1093,10 @@ class EDAutopilot:
             # Submit while still in SC / FSD charging / actively being pulled
             submit_deadline = time.time() + 45.0
             while time.time() < submit_deadline:
+                if self._interdiction_abort or self.terminate:
+                    self.keys.release_all_keys()
+                    self.update_ap_status("Interdiction escape aborted")
+                    return False
                 in_pull = self.status.get_flag(FlagsBeingInterdicted)
                 in_sc = self.status.get_flag(FlagsSupercruise)
                 charging = self.status.get_flag2(Flags2FsdHyperdriveCharging)
@@ -1071,6 +1105,11 @@ class EDAutopilot:
                     break
                 self.set_throttle_0()
                 sleep(0.35)
+
+            if self._interdiction_abort or self.terminate:
+                self.keys.release_all_keys()
+                self.update_ap_status("Interdiction escape aborted")
+                return False
 
             self.update_ap_status("Boosting through FSD cooldown")
             self.set_throttle_100()
@@ -1081,10 +1120,19 @@ class EDAutopilot:
             ):
                 cool_deadline = time.time() + 45.0
                 while time.time() < cool_deadline:
+                    if self._interdiction_abort or self.terminate:
+                        self.keys.release_all_keys()
+                        self.update_ap_status("Interdiction escape aborted")
+                        return False
                     if not self.status.get_flag(FlagsFsdCooldown):
                         break
                     self.keys.send('UseBoostJuice')
                     sleep(0.4)
+
+            if self._interdiction_abort or self.terminate:
+                self.keys.release_all_keys()
+                self.update_ap_status("Interdiction escape aborted")
+                return False
 
             if not self.status.get_flag(FlagsSupercruise):
                 self.update_ap_status("Re-entering supercruise")
@@ -1121,10 +1169,16 @@ class EDAutopilot:
         """
         # If background escape is mid-flight, wait so we don't fight the keyboard
         waited = False
+        wait_deadline = time.time() + 60.0
         while True:
+            if self._interdiction_abort or self.terminate:
+                break
             with self._interdiction_lock:
                 busy = self._interdiction_handling
             if not busy:
+                break
+            if time.time() > wait_deadline:
+                logger.warning('interdiction_check: timed out waiting for escape lock')
                 break
             waited = True
             sleep(0.1)
@@ -1768,6 +1822,7 @@ class EDAutopilot:
 
     def start_interdiction_monitoring(self):
         """Background watch for Being Interdicted / journal Interdicted during assists."""
+        self._interdiction_abort = False
         self._interdiction_monitor_enable = True
         self._interdiction_pull_seen = False
         # Ignore stale journal Interdicted from earlier in the log session
@@ -1788,7 +1843,8 @@ class EDAutopilot:
             logger.debug('Interdiction monitor started')
 
     def stop_interdiction_monitoring(self):
-        """Stop background interdiction watch."""
+        """Stop background interdiction watch; abort in-flight escape if any."""
+        self._interdiction_abort = True
         self._interdiction_monitor_enable = False
 
     def _interdiction_monitor_loop(self):
@@ -3318,6 +3374,9 @@ class EDAutopilot:
         # While Mass Locked, keep boosting (bounded — never spin forever in the slot).
         mass_start = time.time()
         while self.status.get_flag(FlagsFsdMassLocked):
+            if self.terminate or getattr(self, '_interdiction_abort', False):
+                self.keys.release_all_keys()
+                return False
             if (time.time() - mass_start) >= engage_timeout:
                 logger.error(
                     f'sc_engage: still MassLocked after {engage_timeout}s — aborting boost'
@@ -3338,6 +3397,9 @@ class EDAutopilot:
         # Wait for jump to supercruise, keep boosting.
         jump_start = time.time()
         while not self.status.get_flag(FlagsFsdJump):
+            if self.terminate or getattr(self, '_interdiction_abort', False):
+                self.keys.release_all_keys()
+                return False
             if (time.time() - jump_start) >= engage_timeout:
                 logger.error(
                     f'sc_engage: FSD jump not started after {engage_timeout}s'
@@ -4334,6 +4396,7 @@ class EDAutopilot:
 
     def set_overlay(self, enable=False):
         self.config["OverlayTextEnable"] = enable
+        self._overlay_last_snapshot = None
         if enable:
             self.update_overlay()
         else:
@@ -4585,8 +4648,9 @@ class EDAutopilot:
                     print("Trapped generic:" + str(e))
                     logger.debug("AFK Combat Assist trapped generic:" + str(e))
                     traceback.print_exc()
+                finally:
+                    self.stop_sco_monitoring()
 
-                self.stop_sco_monitoring()
                 self.afk_combat_assist_enabled = False
                 self.ap_ckb('afk_stop')
                 self.update_overlay()
@@ -4604,6 +4668,8 @@ class EDAutopilot:
                     print("Trapped generic:" + str(e))
                     logger.debug("DSS Assist trapped generic:" + str(e))
                     traceback.print_exc()
+                finally:
+                    self.keys.release_all_keys()
 
                 self.dss_assist_enabled = False
                 self.ap_ckb('dss_stop')
@@ -4731,8 +4797,11 @@ class EDAutopilot:
                         # Reload templates for this ship
                         self.templ.reload_templates(self.scr.scaleX, self.scr.scaleY)
 
-            self.update_overlay()
-            cv2.waitKey(10)
+            # Idle tick: overlay only when enabled; waitKey only when CV windows are live
+            if self.config.get('OverlayTextEnable'):
+                self.update_overlay()
+            if self.cv_view or self.debug_overlay or self.debug_show_compass_overlay or self.debug_show_target_overlay:
+                cv2.waitKey(10)
             # Catch EDAP_Interrupt raised while idle to prevent killing the engine loop
             try:
                 sleep(1)

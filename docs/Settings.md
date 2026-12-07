@@ -17,7 +17,7 @@
 * Home - Start FSD Assist
 * Ins  - Start SC Assist
 * Pg Up - Start Robigo Assist
-* End  - Terminate any running assistants
+* End  - Terminate any running assistants (all Main + Debug/Test assists)
 
 Hot keys are now configurable in the config-AP.json file, so you can remap them. Be sure not to use any keys you have mapped in ED.
 The hotkey must be in the format 'ctrl+shift+a, s'. This would trigger when the user holds ctrl, shift and "a" at once, releases, and then presses "s". To represent literal commas, pluses, and spaces, use their names ('comma', 'plus', 'space').

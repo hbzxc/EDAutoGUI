@@ -170,19 +170,30 @@ class PowerplayTab:
             pass
         cfg['PowerplayAllowPlanetary'] = bool(self.planetary_var.get())
 
+    def _set_find_busy(self, busy: bool, status: str | None = None):
+        self._busy = busy
+        state = 'disabled' if busy else 'normal'
+        self.btn_find.config(state=state)
+        self.btn_auto.config(state=state)
+        self.btn_use.config(state=state)
+        if busy:
+            self.find_progress.pack(side='left', padx=(8, 4))
+            self.find_progress.start(12)
+        else:
+            self.find_progress.stop()
+            self.find_progress.pack_forget()
+        if status is not None:
+            self.status_var.set(status)
+
     def find_loops(self):
         if self._busy:
             return
         self._apply_filter_vars_to_config()
-        self._busy = True
-        self.btn_find.config(state='disabled')
-        self.find_progress.pack(side='left', padx=(8, 4))
-        self.find_progress.start(12)
-        self.status_var.set('Searching Spansh…')
+        self._set_find_busy(True, 'Searching Spansh…')
 
         def work():
             def progress(msg: str):
-                self.frame.after(0, lambda: self.status_var.set(msg))
+                self.frame.after(0, lambda m=msg: self.status_var.set(m))
 
             try:
                 result = self.finder.find_loops(progress=progress)
@@ -194,10 +205,7 @@ class PowerplayTab:
                 err = result.error if result else 'Unknown error'
 
             def done():
-                self._busy = False
-                self.btn_find.config(state='normal')
-                self.find_progress.stop()
-                self.find_progress.pack_forget()
+                self._set_find_busy(False)
                 self.loops = []
                 for iid in self.tree.get_children():
                     self.tree.delete(iid)
@@ -246,6 +254,9 @@ class PowerplayTab:
         return None
 
     def auto_select(self):
+        if self._busy:
+            messagebox.showinfo('Powerplay', 'Busy — wait for the current search/apply to finish.')
+            return
         if not self.loops:
             messagebox.showinfo('Powerplay', 'Find loops first.')
             return
@@ -257,6 +268,9 @@ class PowerplayTab:
         self.use_selected()
 
     def use_selected(self):
+        if self._busy:
+            messagebox.showinfo('Powerplay', 'Busy — wait for the current search/apply to finish.')
+            return
         loop = self._selected_loop()
         if loop is None:
             messagebox.showinfo('Powerplay', 'Select a loop in the list first.')
@@ -268,13 +282,7 @@ class PowerplayTab:
         if self._busy:
             messagebox.showinfo('Powerplay', 'Busy — wait for the current search/apply to finish.')
             return
-        self._busy = True
-        self.btn_use.config(state='disabled')
-        self.btn_auto.config(state='disabled')
-        self.btn_find.config(state='disabled')
-        self.find_progress.pack(side='left', padx=(8, 4))
-        self.find_progress.start(12)
-        self.status_var.set('Finding best filler trades between stations…')
+        self._set_find_busy(True, 'Finding best filler trades between stations…')
 
         def work():
             path = ''
@@ -290,12 +298,7 @@ class PowerplayTab:
                 err = str(e)
 
             def done():
-                self._busy = False
-                self.btn_use.config(state='normal')
-                self.btn_auto.config(state='normal')
-                self.btn_find.config(state='normal')
-                self.find_progress.stop()
-                self.find_progress.pack_forget()
+                self._set_find_busy(False)
                 if err or not path:
                     self.status_var.set(f'Apply failed: {err or "unknown error"}')
                     messagebox.showerror('Powerplay', err or 'Failed to export waypoints.')
