@@ -957,58 +957,26 @@ class PowerContact:
             )
 
         # --- Enter DELIVERABLES list (Right) ---
-        # Row target is identified by white commodity text (reliable OCR), NOT the
-        # orange-on-orange HAND IN button (low contrast — often unreadable).
         # Typical layout: row1 UNAVAILABLE, row2 commodity + HAND IN, row3 UNAVAILABLE.
         self.keys.send('UI_Right')
         sleep(0.3)
         self._draw_region(
             'pp_actions', actions_reg,
-            f'Deliverables — find: {commodity} (ignore HAND IN OCR)',
+            f'Deliverables — {commodity}',
             (255, 128, 0),
         )
 
-        on_row = False
-        for step in range(5):
-            hl = self._highlight_blob_in_region(actions_reg, 'pp_deliver_row')
-            logger.info(f'Deliverables row {step} highlight={hl!r}')
-            # Subtle brown row highlight often fails contour detect — also try
-            # matching commodity tokens if highlight crop is weak but non-empty.
-            if self._blob_matches_commodity(hl, commodity):
-                on_row = True
-                self._draw_region(
-                    'pp_actions', actions_reg,
-                    f'On deliverables row: {commodity}',
-                    (0, 255, 0),
-                )
-                break
-            # Skip UNAVAILABLE rows when highlight OCR can read them
-            if hl and 'UNAVAILABLE' in hl.upper() and not self._blob_matches_commodity(hl, commodity):
-                self.keys.send('UI_Down')
-                sleep(0.22)
-                continue
-            if step == 0 and not hl:
-                # Highlight contour miss (common — row tint is weak) → 2nd-row path
-                break
-            self.keys.send('UI_Down')
-            sleep(0.22)
-
-        if not on_row:
-            self._draw_region(
-                'pp_actions', actions_reg,
-                'Default: 2nd deliverables row (HAND IN commodity)',
-                (0, 165, 255),
-            )
-            logger.info(
-                f'Selecting 2nd DELIVERABLES row for {commodity!r} '
-                f'(HAND IN button is not OCR-trusted)'
-            )
-            self.keys.send('UI_Left')
-            sleep(0.15)
-            self.keys.send('UI_Right')
-            sleep(0.22)
-            self.keys.send('UI_Down')  # Franchise Package → Industrial Equipment
-            sleep(0.22)
+        # True position from ABOVE before Select: hold Up to first row, then Down to HAND IN.
+        # (Focus often starts below the HAND IN row; selecting from there misses it.)
+        self._draw_region(
+            'pp_actions', actions_reg,
+            'Hold Up → top, then Down to HAND IN row, then Select',
+            (0, 255, 255),
+        )
+        self.keys.send('UI_Up', hold=3.0)
+        sleep(0.25)
+        self.keys.send('UI_Down')  # 1st UNAVAILABLE → 2nd HAND IN commodity
+        sleep(0.25)
 
         # Open qty popup (defaults to CANCEL — same as collect)
         self.keys.send('UI_Select')

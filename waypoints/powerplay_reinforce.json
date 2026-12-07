@@ -31,7 +31,7 @@
         "UpdateCommodityCount": false,
         "FleetCarrierTransfer": false,
         "Skip": false,
-        "Completed": true
+        "Completed": false
     },
     "2": {
         "SystemName": "Piscium Sector DQ-Y b4",
