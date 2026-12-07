@@ -368,6 +368,25 @@ class PowerContact:
         blob = ' '.join(str(t) for t in (textlist or [])).upper()
         return blob, quad
 
+    def _open_power_contact_if_highlighted(self, list_reg: dict, title_reg: dict) -> bool:
+        """Select when highlight OCR already shows Power Contact."""
+        blob, _quad = self._highlighted_contact_blob(list_reg)
+        logger.info(f'Contacts highlight OCR: {blob!r}')
+        if not self._blob_is_power_contact(blob):
+            return False
+        self._draw_region(
+            'pp_actions', list_reg,
+            'Highlighted: POWER CONTACT — selecting',
+            (0, 255, 0),
+        )
+        self.keys.send('UI_Select')
+        sleep(0.45)
+        if self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=4):
+            return True
+        self.keys.send('UI_Select')
+        sleep(0.35)
+        return bool(self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=3.5))
+
     def _select_power_contact_from_contacts_grid(self, list_reg: dict, title_reg: dict) -> bool:
         """Contacts is a 2-column tile grid — navigate until Power Contact is highlighted, then Select.
 
@@ -377,12 +396,20 @@ class PowerContact:
           Material Trader| System Colonisation
         """
         # Focus top-left tile (Administrative Contact)
-        self.keys.send('UI_Up', repeat=4)
+        self.keys.send('UI_Up', repeat=3)
         self.keys.send('UI_Left', repeat=2)
-        sleep(0.25)
+        sleep(0.15)
 
-        # Zigzag the 2-column grid: Left/Right alternate with Down between rows.
-        # Empty first move = check starting tile.
+        # Fast path: Power Contact is usually row 2 left → one Down from Admin
+        self.keys.send('UI_Down')
+        sleep(0.18)
+        if self._open_power_contact_if_highlighted(list_reg, title_reg):
+            return True
+
+        # Fallback zigzag if layout differs
+        self.keys.send('UI_Up', repeat=3)
+        self.keys.send('UI_Left', repeat=2)
+        sleep(0.15)
         moves = [
             None,
             'UI_Right',
@@ -392,29 +419,22 @@ class PowerContact:
             'UI_Right',
             'UI_Down',
             'UI_Left',
-            'UI_Down',
-            'UI_Right',
         ]
-
         for i, move in enumerate(moves):
             if move:
                 self.keys.send(move)
-                sleep(0.22)
-
+                sleep(0.16)
             self._draw_region(
                 'pp_actions', list_reg,
                 f'Contacts grid — highlight OCR (step {i})',
                 (255, 128, 0),
             )
             blob, _quad = self._highlighted_contact_blob(list_reg)
-            logger.info(f'Contacts highlight OCR: {blob!r}')
-
+            logger.info(f'Contacts highlight OCR (fallback {i}): {blob!r}')
             if blob and 'BACK' in blob and 'CONTACT' not in blob:
-                # Landed on footer BACK — nudge up into the grid
                 self.keys.send('UI_Up', repeat=2)
-                sleep(0.2)
+                sleep(0.15)
                 continue
-
             if self._blob_is_power_contact(blob):
                 self._draw_region(
                     'pp_actions', list_reg,
@@ -422,19 +442,14 @@ class PowerContact:
                     (0, 255, 0),
                 )
                 self.keys.send('UI_Select')
-                sleep(0.6)
-                if self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=6):
+                sleep(0.45)
+                if self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=4):
                     return True
                 self.keys.send('UI_Select')
-                sleep(0.45)
-                if self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=5):
-                    return True
-
-            # Fallback: whole-region OCR already sees Power Contact but highlight failed —
-            # keep walking; do NOT Select until highlight matches.
-            if not blob and self._ocr_blob_has_power_contact(list_reg):
-                logger.debug('Power Contact visible in grid but highlight OCR empty — continuing walk')
-
+                sleep(0.35)
+                return bool(
+                    self.ocr.wait_for_text(self.ap, self._title_texts(), title_reg, timeout=3.5)
+                )
         return False
 
     def goto_power_contact(self) -> bool:
@@ -527,7 +542,7 @@ class PowerContact:
             (0, 255, 0),
         )
         self.keys.send('UI_Select')
-        sleep(0.7)
+        sleep(0.45)
         self.ap_ckb('log', 'Opened Contacts from Station Services')
 
         # --- Step 2: Contacts grid → highlight Power Contact tile → open ---
@@ -608,6 +623,7 @@ class PowerContact:
           4. Commodity is usually the 2nd row (e.g. Sirius Industrial Equipment)
           5. Select opens qty popup (defaults to CANCEL) → Up to slider →
              Right-hold max → Down to COLLECT → Select
+          6. If free cargo remains, max-collect again (up to 5 passes)
         """
         if not commodity:
             self.ap_ckb('log', 'No reinforcement commodity specified.')
@@ -636,165 +652,130 @@ class PowerContact:
         )
         self._show_cv_crop('pp_actions', actions_reg, f'Collect: {commodity}')
 
-        # --- Sidebar: top → Down once = Collect Allocated Resources → Select to open ---
-        # Icons alone are not OCR'd; the panel text appears only after Select.
+        # --- Sidebar: top → Down once = Collect Allocated Resources → Select ---
         self.keys.send('UI_Left', repeat=3)
-        self.keys.send('UI_Up', repeat=10)
-        sleep(0.25)
+        self.keys.send('UI_Up', hold=1.5)
+        sleep(0.12)
         self.keys.send('UI_Down')
-        sleep(0.25)
+        sleep(0.18)
         self._draw_region(
             'pp_actions', actions_reg,
             'Select → open Collect Allocated Resources',
             (255, 128, 0),
         )
         self.keys.send('UI_Select')
-        sleep(0.55)
+        sleep(0.4)
 
-        opened_collect = False
-        for attempt in range(3):
-            blob = self._region_blob(actions_reg, 'pp_collect_section')
-            logger.info(f'Collect section OCR (attempt {attempt}): {blob[:160]!r}')
+        blob = self._region_blob(actions_reg, 'pp_collect_section')
+        logger.info(f'Collect section OCR: {blob[:160]!r}')
+        deliver_only = (
+            'DELIVER' in blob
+            and 'ALLOCAT' in blob
+            and 'COLLECT' not in blob
+            and not ('CURRENT' in blob and 'QUOTA' in blob)
+        )
+        if deliver_only:
+            logger.warning('Opened Deliver — correcting to Collect')
+            self.keys.send('UI_Left', repeat=2)
+            sleep(0.1)
+            self.keys.send('UI_Up', hold=1.2)
+            sleep(0.1)
+            self.keys.send('UI_Down')
+            sleep(0.15)
+            self.keys.send('UI_Select')
+            sleep(0.4)
 
-            # Reject Deliver-only panel (false positive on ALLOCAT*)
-            deliver_only = (
-                'DELIVER' in blob
-                and 'ALLOCAT' in blob
-                and 'COLLECT' not in blob
-                and not ('CURRENT' in blob and 'QUOTA' in blob)
-            )
-            if deliver_only:
-                self._draw_region(
-                    'pp_actions', actions_reg,
-                    'Wrong panel: DELIVER ALLOCATED — moving to Collect',
-                    (0, 0, 255),
-                )
-                logger.warning('Opened Deliver Allocated Resources — correcting to Collect')
-                # Back to sidebar, go to top, Down to Collect, Select again
-                self.keys.send('UI_Left', repeat=2)
-                sleep(0.15)
-                self.keys.send('UI_Up', repeat=10)
-                sleep(0.15)
-                self.keys.send('UI_Down')
-                sleep(0.2)
-                self.keys.send('UI_Select')
-                sleep(0.55)
-                continue
+        # --- CURRENT QUOTA: known path Right → top → 2nd row (commodity) ---
+        self.keys.send('UI_Right')
+        sleep(0.2)
 
-            if (
-                ('COLLECT' in blob and 'ALLOCAT' in blob)
-                or ('CURRENT' in blob and 'QUOTA' in blob)
-            ):
-                opened_collect = True
-                self._draw_region(
-                    'pp_actions', actions_reg,
-                    'Opened: COLLECT ALLOCATED RESOURCES',
-                    (0, 255, 0),
-                )
-                break
+        def _free_cargo() -> int:
+            try:
+                cap = int(self.ap.jn.ship_state().get('cargo_capacity') or 0)
+                used = int(self.ap.status.get_cleaned_data().get('Cargo') or 0)
+                return max(0, cap - used)
+            except Exception:
+                return 0
 
+        def _max_collect_once() -> bool:
+            """From quota list: Up to top, 2nd row, open popup, max slider, Collect."""
             self._draw_region(
                 'pp_actions', actions_reg,
-                'Waiting for Collect Allocated panel…',
-                (0, 165, 255),
+                'Hold Up → 2nd quota row → max Collect',
+                (0, 255, 255),
+            )
+            self.keys.send('UI_Up', hold=1.5)
+            sleep(0.12)
+            self.keys.send('UI_Down')  # usually Sirius Industrial Equipment
+            sleep(0.15)
+            # Qty popup defaults to CANCEL
+            self.keys.send('UI_Select')
+            sleep(0.4)
+            self.keys.send('UI_Up', repeat=3)
+            sleep(0.12)
+            self.ap_ckb('log+vce', f'Maxing collect quantity for {commodity}')
+            self.keys.send('UI_Right', hold=3.5)  # hold long enough to hit allocation/cargo cap
+            sleep(0.1)
+            self.keys.send('UI_Down')
+            sleep(0.1)
+            self.keys.send('UI_Select')
+            sleep(0.35)
+            return True
+
+        # Keep max-collecting while allocation + free cargo allow more
+        total_gained = 0
+        after = before
+        max_passes = 5
+        for pass_i in range(max_passes):
+            free = _free_cargo()
+            if free <= 0:
+                logger.info('Collect: cargo full — stopping further passes')
+                break
+            before_pass = after
+            _max_collect_once()
+            gained, after = self.cargo_parser.wait_for_item_change(
+                commodity, before_pass, expect_increase=True, timeout=8.0
+            )
+            if not gained:
+                if pass_i == 0:
+                    self._leave_to_cockpit()
+                    self.ap_ckb(
+                        'log',
+                        f'Collect failed — cargo did not gain {commodity} '
+                        f'(had {before}, still {after}).',
+                    )
+                    return False
+                # Later pass: allocation empty or nothing more to take
+                logger.info(
+                    f'Collect pass {pass_i + 1}: no further gain — stopping'
+                )
+                break
+            delta = after - before_pass
+            total_gained += delta
+            self.ap_ckb('log+vce', f'Collected +{delta}t {commodity} (pass {pass_i + 1})')
+            if _free_cargo() <= 0:
+                break
+            # Still room — try another max collect from the quota list
+            logger.info(
+                f'Collect: free cargo remains — max collect again '
+                f'(pass {pass_i + 2}/{max_passes})'
             )
             sleep(0.35)
 
-        if not opened_collect:
-            logger.warning(
-                'Collect Allocated Resources panel not confirmed by OCR — continuing known path'
-            )
-
-        # --- Enter CURRENT QUOTA list (Right) ---
-        self.keys.send('UI_Right')
-        sleep(0.3)
-        self._draw_region(
-            'pp_actions', actions_reg,
-            f'Quota list — find: {commodity}',
-            (255, 128, 0),
-        )
-
-        # Walk rows until the *highlighted* row matches the commodity.
-        # (Full-panel OCR always sees every quota line — cannot use it for row focus.)
-        # Usual layout: Right lands on 1st row; one Down = 2nd (e.g. Sirius Industrial Equipment).
-        on_row = False
-        for step in range(5):
-            hl = self._highlight_blob_in_region(actions_reg, 'pp_quota_row')
-            logger.info(f'Quota row {step} highlight={hl!r}')
-            if self._blob_matches_commodity(hl, commodity):
-                on_row = True
-                self._draw_region(
-                    'pp_actions', actions_reg,
-                    f'On commodity row: {commodity}',
-                    (0, 255, 0),
-                )
-                break
-            if step == 0 and not hl:
-                # No highlight yet — take the known 2nd-item path
-                break
-            self.keys.send('UI_Down')
-            sleep(0.22)
-
-        if not on_row:
-            self._draw_region(
-                'pp_actions', actions_reg,
-                'Using 2nd quota row (Right + Down×1)',
-                (0, 165, 255),
-            )
-            logger.info(
-                f'Selecting 2nd CURRENT QUOTA item for {commodity!r} '
-                f'(highlight OCR={on_row})'
-            )
-            # Re-enter list at first row, then Down to second
-            self.keys.send('UI_Left')
-            sleep(0.15)
-            self.keys.send('UI_Right')
-            sleep(0.22)
-            self.keys.send('UI_Down')
-            sleep(0.22)
-
-        # Open quantity popup (focus defaults to CANCEL — do NOT Select again yet)
-        self.keys.send('UI_Select')
-        sleep(0.6)
-        self._draw_region(
-            'pp_actions', actions_reg,
-            'Collect popup — Up off CANCEL, max qty, Collect',
-            (255, 128, 0),
-        )
-
-        # Same pattern as commodities buy: leave bottom button → quantity → max → confirm
-        # Popup order (bottom→top): CANCEL → COLLECT → quantity slider (− 0/N +)
-        self.keys.send('UI_Up', repeat=3)
-        sleep(0.2)
-        self.ap_ckb('log+vce', f'Maxing collect quantity for {commodity}')
-        self.keys.send('UI_Right', hold=4)  # hold-right maxes the slider like market buy
-        sleep(0.15)
-        self.keys.send('UI_Down')  # quantity → COLLECT button
-        sleep(0.15)
-        self.keys.send('UI_Select')  # COLLECT
-        sleep(0.55)
-
-        # Wait for cargo update
-        gained = False
-        after = before
-        for _ in range(25):
-            sleep(0.4)
-            self.cargo_parser.force_reread()
-            after = self.cargo_parser.get_item_count(commodity)
-            if after > before:
-                gained = True
-                self.ap_ckb('log+vce', f'Collected {after - before}t {commodity}')
-                break
-
         self._leave_to_cockpit()
-        if not gained:
+        if total_gained > 0:
             self.ap_ckb(
-                'log',
-                f'Collect failed — cargo did not gain {commodity} '
-                f'(had {before}, still {after}).',
+                'log+vce',
+                f'Collected {total_gained}t {commodity} total '
+                f'({before} → {after})',
             )
-            return False
-        return True
+            return True
+        self.ap_ckb(
+            'log',
+            f'Collect failed — cargo did not gain {commodity} '
+            f'(had {before}, still {after}).',
+        )
+        return False
 
     def deliver_reinforcement(self, commodity: str) -> bool:
         """Deliver reinforcement commodity from cargo at Power Contact.
@@ -870,153 +851,70 @@ class PowerContact:
                 return True
             return False
 
-        def _read_deliver_panel_blob() -> str:
-            # Prefer full panel so section headers above actions_reg are included
-            return ' '.join([
-                self._region_blob(panel_reg, 'pp_deliver_panel'),
-                self._region_blob(actions_reg, 'pp_deliver_actions'),
-            ])
-
-        # --- Sidebar from top: Select → OCR (retry); only Down when sure it's wrong ---
+        # --- Sidebar: Deliver is usually top — Select once, light OCR, fix only if Collect ---
         self.keys.send('UI_Left', repeat=3)
-        self.keys.send('UI_Up', repeat=10)
-        sleep(0.25)
-
-        opened_deliver = False
-        for step in range(6):
-            self._draw_region(
-                'pp_panel', panel_reg,
-                f'Sidebar step {step} — Select / OCR for Deliver',
-                (255, 128, 0),
-            )
-            self.keys.send('UI_Select')
-            sleep(0.7)
-
-            # Retry OCR before giving up — panel text can lag after Select
-            blob = ''
-            is_deliver = False
-            is_collect = False
-            for retry in range(3):
-                blob = _read_deliver_panel_blob()
-                logger.info(
-                    f'Deliver sidebar OCR (step {step}, retry {retry}): {blob[:180]!r}'
-                )
-                if _blob_is_deliver_panel(blob):
-                    is_deliver = True
-                    break
-                if _blob_is_collect_panel(blob):
-                    is_collect = True
-                    break
-                sleep(0.35)
-
-            if is_deliver:
-                opened_deliver = True
-                self._draw_region(
-                    'pp_panel', panel_reg,
-                    'Opened: DELIVER ALLOCATED RESOURCES',
-                    (0, 255, 0),
-                )
-                break
-
-            if is_collect:
-                self._draw_region(
-                    'pp_panel', panel_reg,
-                    'Collect panel — next sidebar icon',
-                    (0, 165, 255),
-                )
-                logger.info('Sidebar opened Collect — stepping down toward Deliver')
-            else:
-                # Weak/empty OCR: do NOT Down yet on first icon — Deliver is often #1
-                if step == 0:
-                    self._draw_region(
-                        'pp_panel', panel_reg,
-                        'OCR weak on top icon — assuming Deliver, not Down',
-                        (0, 165, 255),
-                    )
-                    logger.warning(
-                        'Deliver panel OCR weak on first sidebar icon — '
-                        'staying put (Deliver is often top item)'
-                    )
-                    opened_deliver = True
-                    break
-                self._draw_region(
-                    'pp_panel', panel_reg,
-                    'Not Deliver — next sidebar icon',
-                    (0, 165, 255),
-                )
-
-            # Return to sidebar and move to next icon
-            self.keys.send('UI_Left', repeat=2)
-            sleep(0.15)
-            self.keys.send('UI_Down')
-            sleep(0.22)
-
-        if not opened_deliver:
-            logger.warning(
-                'Deliver Allocated Resources panel not confirmed by OCR — continuing known path'
-            )
-
-        # --- Enter DELIVERABLES list (Right) ---
-        # Typical layout: row1 UNAVAILABLE, row2 commodity + HAND IN, row3 UNAVAILABLE.
-        self.keys.send('UI_Right')
-        sleep(0.3)
+        self.keys.send('UI_Up', hold=1.5)
+        sleep(0.12)
         self._draw_region(
-            'pp_actions', actions_reg,
-            f'Deliverables — {commodity}',
+            'pp_panel', panel_reg,
+            'Select → open Deliver Allocated Resources (top)',
             (255, 128, 0),
         )
+        self.keys.send('UI_Select')
+        sleep(0.4)
 
-        # True position from ABOVE before Select: hold Up to first row, then Down to HAND IN.
-        # (Focus often starts below the HAND IN row; selecting from there misses it.)
+        blob = self._region_blob(panel_reg, 'pp_deliver_panel')
+        logger.info(f'Deliver section OCR: {blob[:180]!r}')
+        if _blob_is_collect_panel(blob):
+            logger.info('Top sidebar was Collect — stepping to Deliver')
+            self.keys.send('UI_Left', repeat=2)
+            sleep(0.1)
+            self.keys.send('UI_Down')
+            sleep(0.15)
+            self.keys.send('UI_Select')
+            sleep(0.4)
+        elif not _blob_is_deliver_panel(blob):
+            # Weak OCR on top icon — stay (Deliver is usually first at delivery stations)
+            logger.warning('Deliver panel OCR weak — assuming top sidebar is Deliver')
+
+        # --- DELIVERABLES: Right → hold Up → Down to HAND IN row → Select ---
+        self.keys.send('UI_Right')
+        sleep(0.2)
         self._draw_region(
             'pp_actions', actions_reg,
-            'Hold Up → top, then Down to HAND IN row, then Select',
+            'Hold Up → HAND IN row → Select',
             (0, 255, 255),
         )
-        self.keys.send('UI_Up', hold=3.0)
-        sleep(0.25)
-        self.keys.send('UI_Down')  # 1st UNAVAILABLE → 2nd HAND IN commodity
-        sleep(0.25)
+        self.keys.send('UI_Up', hold=1.5)
+        sleep(0.15)
+        self.keys.send('UI_Down')  # 1st UNAVAILABLE → 2nd HAND IN
+        sleep(0.18)
 
-        # Open qty popup (defaults to CANCEL — same as collect)
         self.keys.send('UI_Select')
-        sleep(0.6)
-        self._draw_region(
-            'pp_actions', actions_reg,
-            'Deliver popup — Up off CANCEL, max qty, confirm',
-            (255, 128, 0),
-        )
-
+        sleep(0.4)
         self.keys.send('UI_Up', repeat=3)
-        sleep(0.2)
+        sleep(0.12)
         self.ap_ckb('log+vce', f'Maxing deliver quantity for {commodity}')
-        self.keys.send('UI_Right', hold=4)
-        sleep(0.15)
-        self.keys.send('UI_Down')  # quantity → confirm (HAND IN)
-        sleep(0.15)
+        self.keys.send('UI_Right', hold=2.5)
+        sleep(0.1)
+        self.keys.send('UI_Down')
+        sleep(0.1)
         self.keys.send('UI_Select')
-        sleep(0.55)
+        sleep(0.35)
 
-        cleared = False
-        after = before
-        for _ in range(25):
-            sleep(0.4)
-            self.cargo_parser.force_reread()
-            after = self.cargo_parser.get_item_count(commodity)
-            if after < before:
-                cleared = True
-                self.ap_ckb('log+vce', f'Delivered {before - after}t {commodity}')
-                break
-
+        cleared, after = self.cargo_parser.wait_for_item_change(
+            commodity, before, expect_increase=False, timeout=8.0
+        )
         self._leave_to_cockpit()
-        if not cleared:
-            self.ap_ckb(
-                'log',
-                f'Deliver failed — still holding {commodity} '
-                f'(had {before}, still {after}).',
-            )
-            return False
-        return True
+        if cleared:
+            self.ap_ckb('log+vce', f'Delivered {before - after}t {commodity}')
+            return True
+        self.ap_ckb(
+            'log',
+            f'Deliver failed — still holding {commodity} '
+            f'(had {before}, still {after}).',
+        )
+        return False
 
 
 class PassengerLounge:

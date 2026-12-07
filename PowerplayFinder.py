@@ -34,13 +34,27 @@ class PowerplayLoop:
     pickup_arrival_ls: float = 0.0
     deliver_arrival_ls: float = 0.0
     score: float = 0.0
+    # Optional market fillers (remaining cargo after Power Contact)
+    fill_outbound: str = ''  # buy at pickup, sell at deliver
+    fill_return: str = ''  # buy at deliver, sell at pickup
+    fill_outbound_profit_t: int = 0
+    fill_return_profit_t: int = 0
 
     @property
     def label(self) -> str:
+        fill = ''
+        if self.fill_outbound or self.fill_return:
+            bits = []
+            if self.fill_outbound:
+                bits.append(f'out {self.fill_outbound}')
+            if self.fill_return:
+                bits.append(f'ret {self.fill_return}')
+            fill = f' | fill {" / ".join(bits)}'
         return (
             f'{self.commodity}: {self.pickup_system}/{self.pickup_station} '
             f'({self.pickup_state}) → {self.deliver_system}/{self.deliver_station} '
             f'({self.deliver_state}) [{self.distance_ly:.1f} ly, ~{self.jumps_est}j]'
+            f'{fill}'
         )
 
 
@@ -345,13 +359,120 @@ class PowerplayFinder:
     def auto_select(self, loops: list[PowerplayLoop]) -> PowerplayLoop | None:
         return loops[0] if loops else None
 
+    def _attach_fill_trades(
+        self,
+        loop: PowerplayLoop,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        """Find highest-value market fillers for remaining cargo both directions."""
+        if not bool(self.ap.config.get('PowerplayFillTradeSpace', True)):
+            return
+        from TradeLoopFinder import TradeLoopFinder
+
+        def report(msg: str) -> None:
+            if progress:
+                try:
+                    progress(msg)
+                except Exception:
+                    pass
+
+        stats = build_ship_trade_stats(self.ap)
+        cargo = int(stats.cargo_capacity or stats.cargo_free or 0)
+        if cargo <= 0:
+            cargo = 400
+        exclude = {loop.commodity}
+        tlf = TradeLoopFinder(self.ap, self.client)
+        max_dist = max(float(loop.distance_ly or 0) * 1.5, 20.0)
+
+        report('Finding outbound filler trade (pickup → deliver)…')
+        outbound = tlf.find_best_leg_between_stations(
+            loop.pickup_system,
+            loop.pickup_station,
+            loop.deliver_system,
+            loop.deliver_station,
+            cargo,
+            exclude_commodities=exclude,
+            max_system_distance=max_dist,
+            progress=report,
+        )
+        if outbound:
+            loop.fill_outbound = outbound.commodity
+            loop.fill_outbound_profit_t = int(outbound.profit_per_ton)
+
+        report('Finding return filler trade (deliver → pickup)…')
+        ret = tlf.find_best_leg_between_stations(
+            loop.deliver_system,
+            loop.deliver_station,
+            loop.pickup_system,
+            loop.pickup_station,
+            cargo,
+            exclude_commodities=exclude,
+            max_system_distance=max_dist,
+            progress=report,
+        )
+        if ret:
+            loop.fill_return = ret.commodity
+            loop.fill_return_profit_t = int(ret.profit_per_ton)
+
     def export_waypoints(
         self,
         loop: PowerplayLoop,
         filepath: str = './waypoints/powerplay_reinforce.json',
+        *,
+        attach_fill_trades: bool = True,
+        progress: Callable[[str], None] | None = None,
     ) -> str:
-        """Write Collect → Deliver → REPEAT waypoint JSON."""
-        qty = 999  # cargo-resume marker; actual collect takes max allocation
+        """Write Collect → Deliver → REPEAT waypoint JSON.
+
+        When PowerplayFillTradeSpace is on, also bakes best Spansh market fillers
+        (qty 9999 = fill remaining free cargo after Power Contact).
+        """
+        if attach_fill_trades and bool(self.ap.config.get('PowerplayFillTradeSpace', True)):
+            try:
+                self._attach_fill_trades(loop, progress=progress)
+            except Exception:
+                logger.exception('Powerplay fill-trade discovery failed; exporting without fillers')
+                if progress:
+                    try:
+                        progress('Fill-trade lookup failed — exporting collect/deliver only.')
+                    except Exception:
+                        pass
+
+        fill = 9999  # buy/sell max → free cargo at Assist time
+        wp1_sell: dict[str, int] = {}
+        wp1_buy: dict[str, int] = {}
+        wp2_sell: dict[str, int] = {}
+        wp2_buy: dict[str, int] = {}
+        wp1_comment = f'Collect {loop.commodity} @ {loop.pickup_system} ({loop.pickup_state})'
+        wp2_comment = f'Deliver {loop.commodity} @ {loop.deliver_system} ({loop.deliver_state})'
+
+        if loop.fill_return:
+            wp1_sell[loop.fill_return] = fill
+            wp2_buy[loop.fill_return] = fill
+        if loop.fill_outbound:
+            wp1_buy[loop.fill_outbound] = fill
+            wp2_sell[loop.fill_outbound] = fill
+
+        if loop.fill_outbound or loop.fill_return:
+            bits = []
+            if loop.fill_return:
+                bits.append(f'sell {loop.fill_return}')
+            bits.append(f'collect {loop.commodity}')
+            if loop.fill_outbound:
+                bits.append(
+                    f'buy {loop.fill_outbound} (~{loop.fill_outbound_profit_t} cr/t)'
+                )
+            wp1_comment = '; '.join(bits)
+            bits2 = []
+            if loop.fill_outbound:
+                bits2.append(f'sell {loop.fill_outbound}')
+            bits2.append(f'deliver {loop.commodity}')
+            if loop.fill_return:
+                bits2.append(
+                    f'buy {loop.fill_return} (~{loop.fill_return_profit_t} cr/t)'
+                )
+            wp2_comment = '; '.join(bits2)
+
         data = {
             'GlobalShoppingList': {
                 'SystemName': '',
@@ -375,13 +496,13 @@ class PowerplayFinder:
                 'GalaxyBookmarkNumber': 0,
                 'SystemBookmarkType': 'Nav Panel OCR',
                 'SystemBookmarkNumber': 1,
-                'SellCommodities': {},
-                'BuyCommodities': {},
+                'SellCommodities': wp1_sell,
+                'BuyCommodities': wp1_buy,
                 'CollectPowerReinforcement': True,
                 'DeliverPowerReinforcement': False,
                 'PowerplayCommodity': loop.commodity,
                 'PowerplayPower': loop.power,
-                'Comment': f'Collect {loop.commodity} @ {loop.pickup_system} ({loop.pickup_state})',
+                'Comment': wp1_comment,
                 'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': False,
@@ -394,14 +515,14 @@ class PowerplayFinder:
                 'GalaxyBookmarkNumber': 0,
                 'SystemBookmarkType': 'Nav Panel OCR',
                 'SystemBookmarkNumber': 1,
-                # SellCommodities used by cargo-resume sync
-                'SellCommodities': {loop.commodity: qty},
-                'BuyCommodities': {},
+                # Market fillers only — cargo-resume uses PowerplayCommodity
+                'SellCommodities': wp2_sell,
+                'BuyCommodities': wp2_buy,
                 'CollectPowerReinforcement': False,
                 'DeliverPowerReinforcement': True,
                 'PowerplayCommodity': loop.commodity,
                 'PowerplayPower': loop.power,
-                'Comment': f'Deliver {loop.commodity} @ {loop.deliver_system} ({loop.deliver_state})',
+                'Comment': wp2_comment,
                 'UpdateCommodityCount': False,
                 'FleetCarrierTransfer': False,
                 'Skip': False,
@@ -426,5 +547,8 @@ class PowerplayFinder:
         os.makedirs(os.path.dirname(os.path.abspath(filepath)) or '.', exist_ok=True)
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
-        logger.info(f'Powerplay reinforce waypoints written: {filepath}')
+        logger.info(
+            f'Powerplay reinforce waypoints written: {filepath} '
+            f'(fill out={loop.fill_outbound or "-"} ret={loop.fill_return or "-"})'
+        )
         return filepath

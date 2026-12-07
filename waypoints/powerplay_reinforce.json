@@ -21,13 +21,15 @@
         "GalaxyBookmarkNumber": 0,
         "SystemBookmarkType": "Nav Panel OCR",
         "SystemBookmarkNumber": 1,
-        "SellCommodities": {},
+        "SellCommodities": {
+            "Palladium": 9999
+        },
         "BuyCommodities": {},
         "CollectPowerReinforcement": true,
         "DeliverPowerReinforcement": false,
         "PowerplayCommodity": "Sirius Industrial Equipment",
         "PowerplayPower": "Li Yong-Rui",
-        "Comment": "Collect Sirius Industrial Equipment @ Lembava (Stronghold)",
+        "Comment": "sell Palladium; collect Sirius Industrial Equipment",
         "UpdateCommodityCount": false,
         "FleetCarrierTransfer": false,
         "Skip": false,
@@ -40,15 +42,15 @@
         "GalaxyBookmarkNumber": 0,
         "SystemBookmarkType": "Nav Panel OCR",
         "SystemBookmarkNumber": 1,
-        "SellCommodities": {
-            "Sirius Industrial Equipment": 999
+        "SellCommodities": {},
+        "BuyCommodities": {
+            "Palladium": 9999
         },
-        "BuyCommodities": {},
         "CollectPowerReinforcement": false,
         "DeliverPowerReinforcement": true,
         "PowerplayCommodity": "Sirius Industrial Equipment",
         "PowerplayPower": "Li Yong-Rui",
-        "Comment": "Deliver Sirius Industrial Equipment @ Piscium Sector DQ-Y b4 (Exploited)",
+        "Comment": "deliver Sirius Industrial Equipment; buy Palladium (~54456 cr/t)",
         "UpdateCommodityCount": false,
         "FleetCarrierTransfer": false,
         "Skip": false,

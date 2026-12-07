@@ -13,11 +13,22 @@ The **Powerplay** tab finds **reinforcement** pickup→delivery loops for your p
    - WP3: `REPEAT`
 5. Enable **Powerplay Reinforce Assist** on the Main tab (or check **Start … after apply**).
 
-Travel uses the same FSD / Nav Panel OCR / Supercruise Assist path as Trade Loop Assist. Station actions use **Power Contact** (not the commodities market).
+Travel uses the same FSD / Nav Panel OCR / Supercruise Assist path as Trade Loop Assist. Station actions use **Power Contact**, then optionally the **commodities market** to fill leftover cargo.
+
+### Fill remaining cargo (market)
+
+When **Use Selected** exports a loop (and `PowerplayFillTradeSpace` is true, default), Spansh picks the **highest cr/t trade** between the pickup and delivery stations each way:
+
+| Waypoint | Order |
+|---|---|
+| WP1 pickup | Sell return filler (if any) → **Collect** reinforcement → Buy outbound filler (fill free space) |
+| WP2 deliver | Sell outbound filler → **Deliver** reinforcement → Buy return filler |
+
+Buy/sell qty is **9999** (max / free cargo). Reinforcement cargo is never sold on the market.
 
 ### Resume from cargo
 
-If `Cargo.json` already holds the reinforcement commodity, Assist resumes at the **deliver** waypoint (same mechanism as Trade Loop Assist sell-resume).
+If `Cargo.json` already holds the reinforcement commodity, Assist resumes at the **deliver** waypoint (keyed off `PowerplayCommodity`, not market Sell lists).
 
 ## Game rules (v1)
 
@@ -40,8 +51,9 @@ Commodity names are Power-specific (e.g. Edmund Mahon → *Alliance Legislative 
 | `PowerplayAllowPlanetary` | false | Include planetary docks |
 | `PowerplayPickupSystemLimit` | 12 | Spansh pickup systems queried |
 | `PowerplayDeliverSystemLimit` | 20 | Spansh delivery systems queried |
+| `PowerplayFillTradeSpace` | true | Bake best Spansh filler trades into Buy/Sell for leftover cargo |
 
-Hop range reuses **Trade hop range** / `TradeJumpRange` from the ship summary (0 = Loadout).
+Hop range reuses **Trade hop range** / `TradeJumpRange` from the ship summary (0 = Loadout). Filler min profit reuses `TradeLoopMinProfitPerTon`.
 
 ## Notes
 

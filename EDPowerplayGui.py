@@ -257,32 +257,84 @@ class PowerplayTab:
         self._apply_loop(loop)
 
     def _apply_loop(self, loop: PowerplayLoop):
-        try:
-            path = self.finder.export_waypoints(loop)
-            loaded = False
-            if hasattr(self.gui, 'waypoint_editor_tab') and self.gui.waypoint_editor_tab:
+        """Export on a worker thread (Spansh can take a while); finish on the UI thread."""
+        if self._busy:
+            messagebox.showinfo('Powerplay', 'Busy — wait for the current search/apply to finish.')
+            return
+        self._busy = True
+        self.btn_use.config(state='disabled')
+        self.btn_auto.config(state='disabled')
+        self.btn_find.config(state='disabled')
+        self.find_progress.pack(side='left', padx=(8, 4))
+        self.find_progress.start(12)
+        self.status_var.set('Finding best filler trades between stations…')
+
+        def work():
+            path = ''
+            err = ''
+
+            def progress(msg: str):
+                self.frame.after(0, lambda m=msg: self.status_var.set(m))
+
+            try:
+                path = self.finder.export_waypoints(loop, progress=progress)
+            except Exception as e:
+                logger.exception('Powerplay apply loop (export)')
+                err = str(e)
+
+            def done():
+                self._busy = False
+                self.btn_use.config(state='normal')
+                self.btn_auto.config(state='normal')
+                self.btn_find.config(state='normal')
+                self.find_progress.stop()
+                self.find_progress.pack_forget()
+                if err or not path:
+                    self.status_var.set(f'Apply failed: {err or "unknown error"}')
+                    messagebox.showerror('Powerplay', err or 'Failed to export waypoints.')
+                    return
                 try:
-                    self.gui.waypoint_editor_tab.editor_load_waypoint_file(path)
-                    loaded = True
-                except Exception:
-                    logger.exception('Powerplay load into waypoint editor')
-            if not self.ed_ap.waypoint.load_waypoint_file(path):
-                messagebox.showerror('Powerplay', f'Wrote {path} but failed to load into Waypoint Assist.')
-                return
-            self.ed_ap.config['WaypointFilepath'] = path
-            msg = f'Applied reinforcement loop to {path}\n\n{loop.label}'
-            if self.start_assist_var.get():
-                if 'Powerplay Reinforce Assist' in self.gui.checkboxvar:
-                    self.gui.checkboxvar['Powerplay Reinforce Assist'].set(1)
-                    self.gui.check_cb('Powerplay Reinforce Assist')
-                messagebox.showinfo('Powerplay', msg + '\n\nStarting Powerplay Reinforce Assist.')
-            else:
-                messagebox.showinfo(
-                    'Powerplay',
-                    msg + '\n\nEnable Powerplay Reinforce Assist on the Main tab when ready.'
-                    + ('' if loaded else ''),
-                )
-            self.status_var.set(f'Applied: {loop.pickup_system} → {loop.deliver_system}')
-        except Exception as e:
-            logger.exception('Powerplay apply loop')
-            messagebox.showerror('Powerplay', str(e))
+                    loaded = False
+                    if hasattr(self.gui, 'waypoint_editor_tab') and self.gui.waypoint_editor_tab:
+                        try:
+                            self.gui.waypoint_editor_tab.editor_load_waypoint_file(path)
+                            loaded = True
+                        except Exception:
+                            logger.exception('Powerplay load into waypoint editor')
+                    if not self.ed_ap.waypoint.load_waypoint_file(path):
+                        messagebox.showerror(
+                            'Powerplay',
+                            f'Wrote {path} but failed to load into Waypoint Assist.',
+                        )
+                        return
+                    self.ed_ap.config['WaypointFilepath'] = path
+                    msg = f'Applied reinforcement loop to {path}\n\n{loop.label}'
+                    if self.start_assist_var.get():
+                        if 'Powerplay Reinforce Assist' in self.gui.checkboxvar:
+                            self.gui.checkboxvar['Powerplay Reinforce Assist'].set(1)
+                            self.gui.check_cb('Powerplay Reinforce Assist')
+                        messagebox.showinfo(
+                            'Powerplay',
+                            msg + '\n\nStarting Powerplay Reinforce Assist.',
+                        )
+                    else:
+                        messagebox.showinfo(
+                            'Powerplay',
+                            msg
+                            + '\n\nEnable Powerplay Reinforce Assist on the Main tab when ready.',
+                        )
+                    self.status_var.set(
+                        f'Applied: {loop.pickup_system} → {loop.deliver_system}'
+                        + (
+                            f' | fill {loop.fill_outbound or "-"} / {loop.fill_return or "-"}'
+                            if (loop.fill_outbound or loop.fill_return)
+                            else ''
+                        )
+                    )
+                except Exception as e:
+                    logger.exception('Powerplay apply loop (UI finish)')
+                    messagebox.showerror('Powerplay', str(e))
+
+            self.frame.after(0, done)
+
+        threading.Thread(target=work, daemon=True).start()

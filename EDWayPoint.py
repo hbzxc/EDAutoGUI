@@ -247,23 +247,38 @@ class EDWayPoint:
         best_names: list[str] = []
 
         for key in station_keys:
-            sell = self.waypoints[key].get('SellCommodities') or {}
-            if not sell:
-                continue
+            wp = self.waypoints[key]
             tons = 0
             names: list[str] = []
-            for commodity in sell:
-                if str(commodity).upper() == 'ALL':
-                    for item in self.cargo_parser.get_items():
-                        count = int(item.get('Count') or 0)
-                        if count > 0:
-                            tons += count
-                            names.append(str(item.get('Name_Localised') or item.get('Name') or commodity))
-                    continue
-                count = self.cargo_parser.get_item_count(str(commodity))
+            pp = (wp.get('PowerplayCommodity') or '').strip()
+
+            # Powerplay deliver: resume when reinforcement commodity is in hold
+            if wp.get('DeliverPowerReinforcement') and pp:
+                count = self.cargo_parser.get_item_count(pp)
                 if count > 0:
-                    tons += count
-                    names.append(str(commodity))
+                    tons = count
+                    names = [pp]
+
+            # Else match SellCommodities (trade loops / powerplay market fillers)
+            sell = wp.get('SellCommodities') or {}
+            if not tons and sell:
+                for commodity in sell:
+                    if pp and str(commodity).strip().upper() == pp.upper():
+                        continue  # R cargo is Power Contact, not market sell
+                    if str(commodity).upper() == 'ALL':
+                        for item in self.cargo_parser.get_items():
+                            count = int(item.get('Count') or 0)
+                            if count > 0:
+                                tons += count
+                                names.append(
+                                    str(item.get('Name_Localised') or item.get('Name') or commodity)
+                                )
+                        continue
+                    count = self.cargo_parser.get_item_count(str(commodity))
+                    if count > 0:
+                        tons += count
+                        names.append(str(commodity))
+
             # Highest matching sell tons; tie → earliest WP (first seen)
             if tons > best_tons:
                 best_tons = tons
@@ -300,17 +315,151 @@ class EDWayPoint:
         calc2 = 1.5 ** self.stats_log['Construction']
         sleep(max(calc1, calc2))
 
+    def _execute_commodities_market(
+        self,
+        ap,
+        dest_key: str,
+        sell_commodities: dict,
+        buy_commodities: dict,
+    ) -> bool:
+        """Open station Commodities Market and run the given sell/buy lists only."""
+        if not sell_commodities and not buy_commodities:
+            return True
+
+        if ap.jn.ship_state()['StationServices'] is not None:
+            if 'commodities' not in ap.jn.ship_state()['StationServices']:
+                self.ap_ckb('log', 'No commodities market at docked location.')
+                return False
+        else:
+            self.ap_ckb('log', 'No station services at docked location.')
+            return False
+
+        market_time_old = ''
+        data = self.market_parser.force_reread()
+        if data is not None:
+            market_time_old = data.get('timestamp', '')
+
+        opened = self.ap.stn_svcs_in_ship.goto_commodities_market()
+        if not opened:
+            logger.error('goto_commodities_market returned False (fill trade)')
+            return False
+
+        self.ap_ckb('log+vce', 'Downloading commodities data from market.')
+        cur_station = (ap.jn.ship_state().get('cur_station') or '').upper()
+        timeout = float(ap.config.get('MarketDownloadTimeout', 45.0))
+        ok = self.market_parser.wait_for_update(
+            old_timestamp=market_time_old,
+            timeout=timeout,
+            expected_station=cur_station,
+        )
+        if not ok:
+            self.ap_ckb('log', 'Market.json did not update in time; aborting market filler.')
+            return False
+
+        cargo_capacity = ap.jn.ship_state()['cargo_capacity']
+
+        if sell_commodities:
+            self.cargo_parser.force_reread()
+            has_sellable = False
+            for key in sell_commodities:
+                if str(key).upper() == 'ALL':
+                    has_sellable = any(
+                        int(item.get('Count') or 0) > 0 for item in self.cargo_parser.get_items()
+                    )
+                    break
+                if self.cargo_parser.get_item_count(str(key)) > 0:
+                    has_sellable = True
+                    break
+            if has_sellable:
+                self.ap.stn_svcs_in_ship.commodities_market.select_sell(ap.keys)
+                for key in sell_commodities:
+                    self.cargo_parser.get_cargo_data()
+                    cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
+                    if key == 'ALL':
+                        for cargo_item in self.cargo_parser.get_items():
+                            name = cargo_item.get('Name')
+                            name_loc = cargo_item.get('Name_Localised', name)
+                            _result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(
+                                ap.keys, name_loc, sell_commodities[key], self.cargo_parser
+                            )
+                            if qty > 0:
+                                self.cargo_parser.wait_for_file_change(cargo_parser_timestamp, 5)
+                                self.cargo_parser.get_cargo_data()
+                                cargo_parser_timestamp = self.cargo_parser.current_data['timestamp']
+                    else:
+                        if self.cargo_parser.get_item(key) is None:
+                            continue
+                        _result, qty = self.ap.stn_svcs_in_ship.commodities_market.sell_commodity(
+                            ap.keys, key, sell_commodities[key], self.cargo_parser
+                        )
+                        if qty > 0:
+                            self.cargo_parser.wait_for_file_change(cargo_parser_timestamp, 5)
+            else:
+                logger.info('Market filler: nothing listed to sell is in cargo; skipping Sell.')
+
+        sleep(0.5)
+
+        if buy_commodities:
+            self.ap.stn_svcs_in_ship.commodities_market.select_buy(ap.keys)
+            for key in buy_commodities:
+                curr_cargo_qty = int(ap.status.get_cleaned_data()['Cargo'])
+                cargo_timestamp = ap.status.current_data['timestamp']
+                free_cargo = cargo_capacity - curr_cargo_qty
+                if free_cargo <= 0:
+                    logger.info('Market filler: no free cargo for buy')
+                    break
+                qty_to_buy = buy_commodities[key]
+                _result, qty = self.ap.stn_svcs_in_ship.commodities_market.buy_commodity(
+                    ap.keys, key, qty_to_buy, free_cargo
+                )
+                logger.info(f'Market filler: bought {qty} of {key}')
+                if qty > 0:
+                    ap.status.wait_for_file_change(cargo_timestamp, 5)
+
+        # Leave market back toward cockpit for Power Contact / undock
+        try:
+            ap.ship_control.goto_cockpit_view()
+        except Exception:
+            pass
+        return True
+
     def execute_trade(self, ap, dest_key) -> bool:
         """Run sell/buy at the current station. Returns False if the trade could not start."""
         wp = self.waypoints[dest_key]
-        # Powerplay reinforcement (Power Contact) — not commodities market
-        commodity = (wp.get('PowerplayCommodity') or '').strip()
-        if wp.get('CollectPowerReinforcement'):
-            self.ap_ckb('log+vce', f'Power Contact: collect {commodity or "reinforcement"}')
-            return bool(ap.stn_svcs_in_ship.power_contact.collect_reinforcement(commodity))
-        if wp.get('DeliverPowerReinforcement'):
-            self.ap_ckb('log+vce', f'Power Contact: deliver {commodity or "reinforcement"}')
-            return bool(ap.stn_svcs_in_ship.power_contact.deliver_reinforcement(commodity))
+        pp_commodity = (wp.get('PowerplayCommodity') or '').strip()
+        is_collect = bool(wp.get('CollectPowerReinforcement'))
+        is_deliver = bool(wp.get('DeliverPowerReinforcement'))
+
+        # Powerplay WP: market sell fillers → Power Contact → market buy fillers
+        if is_collect or is_deliver:
+            sell = dict(wp.get('SellCommodities') or {})
+            buy = dict(wp.get('BuyCommodities') or {})
+            # Never market-sell the reinforcement commodity
+            if pp_commodity:
+                for k in list(sell.keys()):
+                    if str(k).strip().upper() == pp_commodity.upper():
+                        sell.pop(k, None)
+
+            if sell:
+                self.ap_ckb('log+vce', 'Selling market filler before Power Contact…')
+                if not self._execute_commodities_market(ap, dest_key, sell, {}):
+                    logger.warning('Powerplay: market sell filler failed; continuing to Power Contact')
+
+            if is_collect:
+                self.ap_ckb('log+vce', f'Power Contact: collect {pp_commodity or "reinforcement"}')
+                if not ap.stn_svcs_in_ship.power_contact.collect_reinforcement(pp_commodity):
+                    return False
+            if is_deliver:
+                self.ap_ckb('log+vce', f'Power Contact: deliver {pp_commodity or "reinforcement"}')
+                if not ap.stn_svcs_in_ship.power_contact.deliver_reinforcement(pp_commodity):
+                    return False
+
+            if buy:
+                self.ap_ckb('log+vce', 'Buying market filler to fill remaining cargo…')
+                if not self._execute_commodities_market(ap, dest_key, {}, buy):
+                    logger.warning('Powerplay: market buy filler failed')
+                    return False
+            return True
 
         # Get trade commodities from waypoint
         sell_commodities = wp['SellCommodities']

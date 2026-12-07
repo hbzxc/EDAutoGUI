@@ -707,6 +707,186 @@ class TradeLoopFinder:
     def auto_select(self, loops: list[TradeLoop]) -> TradeLoop | None:
         return loops[0] if loops else None
 
+    def find_best_leg_between_stations(
+        self,
+        buy_system: str,
+        buy_station: str,
+        sell_system: str,
+        sell_station: str,
+        cargo: int,
+        *,
+        exclude_commodities: set[str] | None = None,
+        min_profit: int | None = None,
+        max_system_distance: float | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> TradeLoop | None:
+        """Best single-commodity trade from buy_station → sell_station (Spansh).
+
+        Used by Powerplay fill-space: pick highest-profit filler between the two
+        reinforcement docks. Qty at runtime is still free cargo (waypoint 9999).
+        """
+        def report(msg: str) -> None:
+            if progress:
+                try:
+                    progress(msg)
+                except Exception:
+                    pass
+
+        if not buy_system or not buy_station or not sell_system or not sell_station:
+            return None
+        if (
+            buy_system.strip().upper() == sell_system.strip().upper()
+            and buy_station.strip().upper() == sell_station.strip().upper()
+        ):
+            return None
+
+        stats = build_ship_trade_stats(self.ap)
+        hop = float(stats.trade_jump_range or 0) or 50.0
+        cargo = max(1, int(cargo or stats.cargo_capacity or 100))
+        if min_profit is None:
+            min_profit = int(self.ap.config.get('TradeLoopMinProfitPerTon', 1000) or 0)
+        exclude = {str(c).strip().upper() for c in (exclude_commodities or set()) if c}
+        max_jumps = max(1, min(int(self.ap.config.get('TradeLoopMaxJumps', 3) or 3), 5))
+        sys_dist = float(max_system_distance) if max_system_distance and max_system_distance > 0 else (
+            hop * max_jumps * 1.5
+        )
+        parallel = max(1, min(int(self.ap.config.get('TradeLoopParallelQueries', 6) or 6), 10))
+
+        report(
+            f'Spansh best trade {buy_system}/{buy_station} → '
+            f'{sell_system}/{sell_station}…'
+        )
+
+        best: TradeLoop | None = None
+        candidate_names: list[str] = []
+
+        # 1) trade_route — keep rows that land on the peer station
+        try:
+            rows = self.client.trade_route(
+                buy_system,
+                buy_station,
+                max_cargo=cargo,
+                max_hop_distance=max(hop, 1.0) * max_jumps,
+                max_hops=max_jumps,
+                requires_large_pad=bool(stats.requires_large_pad),
+                allow_planetary=bool(self.ap.config.get('TradeLoopAllowPlanetary', False)),
+                allow_player_owned=bool(self.ap.config.get('TradeLoopAllowPlayerOwned', False)),
+                max_system_distance=max(sys_dist, 5.0),
+                max_wait=25.0,  # keep Powerplay apply responsive
+            )
+        except SpanshError as e:
+            logger.warning(f'find_best_leg trade_route failed: {e}')
+            rows = []
+        except Exception:
+            logger.exception('find_best_leg trade_route unexpected')
+            rows = []
+
+        for row in rows or []:
+            for loop in self._parse_route_row_all(row, hop):
+                if loop.commodity.upper() in exclude:
+                    continue
+                if loop.commodity not in candidate_names:
+                    candidate_names.append(loop.commodity)
+                if not self._row_matches_station(
+                    {
+                        'system_name': loop.sell_system,
+                        'name': loop.sell_station,
+                    },
+                    sell_system,
+                    sell_station,
+                ):
+                    continue
+                if loop.profit_per_ton < min_profit:
+                    continue
+                if best is None or loop.total_profit > best.total_profit:
+                    best = loop
+
+        if best is not None:
+            report(
+                f'Best filler: {best.commodity} '
+                f'(~{best.profit_per_ton:,} cr/t, Spansh ~{best.amount}t)'
+            )
+            return best
+
+        # 2) Fallback: commodity_sell for exports seen on trade_route (wrong dest)
+        #    and match the peer station explicitly.
+        if not candidate_names:
+            report('No trade_route candidates for fixed station pair.')
+            return None
+
+        report(
+            f'trade_route missed peer station — probing {len(candidate_names)} '
+            f'exports via commodity_sell…'
+        )
+
+        def _sell_one(name: str) -> tuple[str, list[dict[str, Any]] | None]:
+            try:
+                return name, self.client.commodity_sell(buy_system, name, cargo)
+            except Exception as e:
+                logger.warning(f'find_best_leg commodity_sell {name}: {e}')
+                return name, None
+
+        buy_prices: dict[str, int] = {}
+        # Prefer buy prices from earlier route parse when available
+        for row in rows or []:
+            for loop in self._parse_route_row_all(row, hop):
+                if loop.buy_price > 0:
+                    buy_prices.setdefault(loop.commodity, loop.buy_price)
+
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            futs = {pool.submit(_sell_one, n): n for n in candidate_names[:12]}
+            for fut in as_completed(futs):
+                name, sell_rows = fut.result()
+                if not sell_rows:
+                    continue
+                matched = None
+                for row in sell_rows:
+                    if self._row_matches_station(row, sell_system, sell_station):
+                        matched = row
+                        break
+                if matched is None:
+                    continue
+                buy_price = int(buy_prices.get(name) or 0)
+                # If buy price unknown, try commodity_buy at buy station
+                if buy_price <= 0:
+                    try:
+                        brows = self.client.commodity_buy(buy_system, name, cargo)
+                    except Exception:
+                        brows = None
+                    for brow in brows or []:
+                        if not self._row_matches_station(brow, buy_system, buy_station):
+                            continue
+                        for m in brow.get('market') or []:
+                            if (m.get('commodity') or '').upper() == name.upper():
+                                buy_price = int(m.get('buy_price') or 0)
+                                break
+                        if buy_price > 0:
+                            break
+                if buy_price <= 0:
+                    continue
+                loop = self._loop_from_sell_row(
+                    matched,
+                    commodity=name,
+                    buy_system=buy_system,
+                    buy_station=buy_station,
+                    buy_price=buy_price,
+                    amount=cargo,
+                    ship_hop_ly=hop,
+                )
+                if loop is None or loop.profit_per_ton < min_profit:
+                    continue
+                if best is None or loop.total_profit > best.total_profit:
+                    best = loop
+
+        if best is not None:
+            report(
+                f'Best filler (sell probe): {best.commodity} '
+                f'(~{best.profit_per_ton:,} cr/t)'
+            )
+        else:
+            report('No profitable filler trade for this station pair.')
+        return best
+
     def export_waypoints(self, loop: TradeLoop, filepath: str = './waypoints/trade_loop.json') -> str:
         """Write Buy/Sell (optional return) → REPEAT waypoint JSON for EDWayPoint."""
         # WP1 origin: sell return load (if any) then buy outbound
